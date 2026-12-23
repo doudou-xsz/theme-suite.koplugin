@@ -1,8 +1,8 @@
 -- REFERENCE ONLY — this file is NOT loaded at runtime since v3.12.
 -- The built-in presets are inlined in main.lua (BUILTIN_PRESETS), because
 -- pluginloader.lua appends every plugin dir to package.path and Lua caches
--- require() by bare module name: a foreign presets.lua can occupy that
--- bare name and hijack require("presets").
+-- require() by bare module name: aireadingassistant.koplugin also ships a
+-- presets.lua and hijacked require("presets") with its 6 AI-provider records.
 -- Keep this file in sync with main.lua if you ever edit the theme list.
 --
 -- v3.31: 8 selected presets (deleted 太阳雨·蓝/雨夜 + 文艺复兴·鎏金/烛光,
@@ -17,7 +17,7 @@ local presets = {
       day = { bg = "#FFFFFF", fg = "#000000", ul = "#000000" },
       night = { bg = "#000000", fg = "#FFFFFF", ul = "#FFFFFF" } },
 
-    -- 太阳雨 / 文艺复兴（先前自制主题，v3.31 去 ★）
+    -- 太阳雨 / 文艺复兴（源自 appearance.koplugin 的自制主题，v3.31 去 ★）
     { key = "sunrain", label = "太阳雨·晴/夜", fg_note = "蓝字", bg_note = "米白底",
       day = { bg = "#FDFBF6", fg = "#334E68", ul = "#4A90C2" },
       night = { bg = "#141E2A", fg = "#D8E4F0", ul = "#7AB8E8" } },

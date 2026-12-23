@@ -1,19 +1,19 @@
 --[[
-Theme Suite (阅读背景)  v3.32 — self-contained
+Theme Suite (阅读背景)  v3.31 — self-contained
 ===============================================
 One tap applies a coordinated theme: book text color + page background color
 + a single user-chosen background image + underline color + page margins
 + page mode (text / comic / auto). Saved as a named theme and applied as
-global defaults.
+global defaults. Does NOT depend on appearance.koplugin or custombg.koplugin.
 
 Implementation:
   * Text/background color -> hook ReaderStyleTweak:getCssText() and inject
-    `body { color: ...; background-color: ... !important }`). Works on
-    reflowable docs (EPUB/TXT/HTML/FB2).
+    `body { color: ...; background-color: ... !important }` (same technique
+    appearance.koplugin uses). Works on reflowable docs (EPUB/TXT/HTML/FB2).
   * Background image -> ONE user-picked image via file chooser; scaled to
     screen and applied with native document:setBackgroundImage().
-  * Underline color -> runtime injection: replace the `resolveLineColor`
-    upvalue of
+  * Underline color -> runtime injection into the UNMODIFIED
+    fulltextunderline.koplugin: replace the `resolveLineColor` upvalue of
     pagegrid's drawLines (same debug.getupvalue/setupvalue technique KOReader's
     own frontend/userpatch.lua uses). Original grayscale resolver is kept and
     called whenever no color applies, so no other underline feature changes.
@@ -93,9 +93,9 @@ Implementation:
     pure black and paper/eye-care backgrounds). Rendered as two-level dynamic
     submenus so an e-ink menu never pages through a flat list of 30 items.
   * Module-name isolation (v3.12): pluginloader.lua appends EVERY plugin dir
-    to package.path, and Lua caches by bare module name. A foreign
-    presets.lua could hijack require("presets"), so the built-in theme menu
-    showed foreign records. Built-in
+    to package.path, and Lua caches by bare module name. aireadingassistant's
+    presets.lua (6 AI-provider records) hijacked require("presets"), so the
+    built-in theme menu showed "6 unnamed themes with no content". Built-in
     themes are now inlined; only pcall-guarded require("pagemode") remains.
     isValidTheme() filters foreign/partial records out of menus, rejects
     applyTheme() on them, and repairs a polluted current_theme at load.
@@ -164,12 +164,12 @@ Implementation:
 
   * v3.30 (previous): presets + menu hygiene. "内置主题" is now
     "预设背景色主题", trimmed from 19 to 10 curated colour sets borrowed
-    from earlier curated themes (★ 太阳雨 / 文艺复兴 / 复古 ...).
+    from appearance.koplugin's theme_list (★ 太阳雨 / 文艺复兴 / 复古 ...).
     Presets are colour-only records with NO snapshot flag: they were being
     reported as "旧格式（字段不全）" on every tap and in diagnostics, so the
     legacy warning / ·旧 marker / snapshot readout are now restricted to USER
-    themes. The preset menu previews each font colour: when inline-colour
-    rendering is available the theme name is drawn in its
+    themes. The preset menu previews each font colour: when appearance's
+    TextWidget § inline-colour patch is loaded the theme name is drawn in its
     own day fg (蓝色字 for 太阳雨, 黑字 for 黑白/复古); otherwise it falls back
     to a plain "（蓝字·米白底）" note plus exact hex values in help_text.
     "重置为默认设置…" is now the FIRST menu entry with an explicit
@@ -231,9 +231,10 @@ local T = require("ffi/util").template
 
 -- CRITICAL (v3.12): NEVER require("presets") here. pluginloader.lua appends
 -- EVERY plugin directory to package.path, and Lua caches modules by bare name
--- in package.loaded. A foreign presets.lua may occupy that bare name;
--- if it loads first, our require("presets") silently receives foreign
--- records -> "6 unnamed themes with no content". Built-in themes
+-- in package.loaded. aireadingassistant.koplugin also ships presets.lua (a
+-- 6-entry AI-provider array) and requires("presets") from ai_query.lua and
+-- settings_menu.lua; if it loads first, our require("presets") silently
+-- receives THAT array -> "6 unnamed themes with no content". Built-in themes
 -- are therefore inlined below. presets.lua is kept as a readable reference
 -- only; it is NOT loaded at runtime.
 -- v3.31: only 8 of the v3.30 presets were kept (deleted #3 太阳雨·蓝/雨夜
@@ -242,15 +243,15 @@ local T = require("ffi/util").template
 -- 8 kept + 10 reader-friendly hue presets appended at the end.
 -- All daytime combos are low-saturation light paper + dark ink; night scenes
 -- invert to a dark ground with a light tint of the same hue. fg_note/bg_note
--- are the plain-text fallback for the font-colour preview when inline-colour
--- rendering is unavailable; display-only, never used by renderer.
+-- are the plain-text fallback for the font-colour preview when appearance's
+-- inline-colour patch is unavailable; display-only, never used by renderer.
 local BUILTIN_PRESETS = {
     -- 最基础：黑白常规（第一套，也是残缺 current_theme 的回退主题）
     { key = "bw_classic", label = "黑白·常规", fg_note = "黑字", bg_note = "白底",
       day = { bg = "#FFFFFF", fg = "#000000", ul = "#000000" },
       night = { bg = "#000000", fg = "#FFFFFF", ul = "#FFFFFF" } },
 
-    -- 太阳雨 / 文艺复兴（先前自制主题，v3.31 去 ★）
+    -- 太阳雨 / 文艺复兴（源自 appearance.koplugin 的自制主题，v3.31 去 ★）
     { key = "sunrain", label = "太阳雨·晴/夜", fg_note = "蓝字", bg_note = "米白底",
       day = { bg = "#FDFBF6", fg = "#334E68", ul = "#4A90C2" },
       night = { bg = "#141E2A", fg = "#D8E4F0", ul = "#7AB8E8" } },
@@ -348,16 +349,11 @@ local UI_BG_KEY = "ui_bg_enabled"
 -- colour image instead. It is a DEVICE setting, not part of a theme snapshot.
 local COLOR_EINK_KEY = "color_eink"
 
--- v3.32: keep the decorative wallpaper completely static on B&W e-ink by
--- narrowing page-turn refreshes to the text viewport. Global switch, not part
--- of a theme snapshot; default false so existing installs are untouched.
-local FIXED_BG_KEY = "fixed_bg"
-
 -- Underline color policy (global, stored in settings/theme_suite.lua):
 --   "follow_font" -> current theme's font color (fg)
 --   "theme"       -> current theme's own underline preset (ul)
 --   "custom"      -> a fixed hex chosen by the user
---   "off"         -> leave underline colour completely untouched
+--   "off"         -> leave the underline plugin completely untouched
 local UNDERLINE_MODE_KEY = "underline_mode"
 local UNDERLINE_HEX_KEY = "underline_hex"
 local TEXT_COLOR_MODE_KEY = "text_color_mode"
@@ -394,7 +390,7 @@ local COMIC_SCOPE_KEY = "comic_scope"
 -- NOT here: "重置为默认设置" must never delete themes the user saved.
 local RESETTABLE_KEYS = {
     CURRENT_THEME_KEY, BG_IMAGE_KEY, BG_IMAGE_NIGHT_KEY, BG_REFRESH_KEY, UI_BG_KEY,
-    COLOR_EINK_KEY, FIXED_BG_KEY,
+    COLOR_EINK_KEY,
     UNDERLINE_MODE_KEY, UNDERLINE_HEX_KEY,
     TEXT_COLOR_MODE_KEY, TEXT_COLOR_HEX_KEY,
     BG_COLOR_MODE_KEY, BG_COLOR_HEX_KEY,
@@ -679,7 +675,6 @@ local ui_bg_enabled = true
 -- layer text mask, no ghosting. true = colour e-ink: hand a COLOUR
 -- background image to crengine and let it draw colour content natively.
 local color_eink_enabled = false
-local fixed_bg_enabled = false
 local underline_mode = "follow_font"
 local underline_hex = nil
 local text_color_mode = "theme"
@@ -772,7 +767,6 @@ local function loadState()
     -- stored in a theme. Default false keeps every existing B&W install on
     -- the v3.21 no-ghosting pipeline.
     color_eink_enabled = suite_settings:readSetting(COLOR_EINK_KEY) == true
-    fixed_bg_enabled = suite_settings:readSetting(FIXED_BG_KEY) == true
     -- v3.27: the UI-layer wallpaper is no longer an independent switch.
     -- Text books paint it in the UI layer (no ghosting) UNLESS this is a
     -- colour panel (v3.29), where crengine must draw colour natively.
@@ -803,7 +797,7 @@ local function stripAlpha(hex)
 end
 
 -- Hex color the underline should use right now, or nil to fall back to the
--- original grayscale resolver.
+-- underline plugin's original grayscale resolver.
 local function currentUnderlineHex()
     if underline_mode == "off" then return nil end
     if underline_mode == "custom" then return underline_hex end
@@ -1377,161 +1371,11 @@ local function installUiLayerHooks(_)
     return installReaderViewHooks()
 end
 
--- v3.32: optional "固定背景图（仅文字区刷新）" mode for B&W Kindle.
---
--- Kindle's e-ink controller only drives the dirty rectangle. KOReader's
--- page-turn calls `UIManager:setDirty(self.view.dialog, "partial")` WITHOUT a
--- region (readerpaging.lua), so UIManager fills in the whole screen
--- (uimanager.lua:1242) and the decorative wallpaper outside the text box
--- ripples along with the glyphs. Every FULL_REFRESH_COUNT-th partial is also
--- promoted to "full" / GC16 black flash (uimanager.lua:1227-1239).
---
--- With this switch on, we narrow those page-turn requests to the engine's
--- text viewport (visible_area + state.offset, i.e. the exact area our
--- composeWallpaperRegion already repaints with wallpaper + text mask) AND
--- downgrade the waveform from "partial" to "ui".
--- On Kindle, "partial" maps to REAGL / GLR16, which the EPDC driver forces
--- to UPDATE_MODE_FULL (framebuffer_mxcfb.lua:409). REAGL recalculates the
--- panel's waveform history over the whole display, so clipping only the
--- region still rippled the wallpaper outside the text box. "ui" maps to
--- GC16_FAST / AUTO (non-REAGL, UPDATE_MODE_PARTIAL), so the driver drives
--- ONLY the clipped rectangle: grayscale, non-flashing, and the wallpaper
--- outside the text viewport stays physically untouched.
--- Explicit full refreshes (settings changes, manual full refresh, chapter
--- boundaries) are deliberately left alone: they wash out accumulated
--- ghosting, and the next pages stay static again.
-local fixed_bg_hooks_installed = false
-local fixed_bg_clipped_count = 0
-local fixed_bg_no_promote_count = 0
-local fixed_bg_last_refresh = "（无）"
-
-local function fixedBgActive()
-    return fixed_bg_enabled and ui_bg_enabled and type(UIManager) == "table"
-end
-
--- Only narrow refreshes while the reader surface itself is the only window on
--- the stack. A menu / dialog / keyboard on top needs its own screen refresh.
-local function fixedBgReaderOnly()
-    local stack = type(UIManager) == "table" and UIManager._window_stack
-    if type(stack) ~= "table" then return false end
-    local inst = ThemeSuite.instance
-    local dialog = inst and inst.ui and inst.ui.view and inst.ui.view.dialog
-    for _i, entry in ipairs(stack) do
-        local w = entry and entry.widget
-        if w and w ~= dialog then return false end
-    end
-    return true
-end
-
-local function fixedBgTextRegion()
-    local inst = ThemeSuite.instance
-    local view = inst and inst.ui and inst.ui.view
-    if type(view) ~= "table" or type(view.visible_area) ~= "table" then return nil end
-    local va = view.visible_area
-    local w, h = va.w, va.h
-    if not w or not h or w <= 0 or h <= 0 then return nil end
-    local dimen = view.dimen
-    local off = view.state and view.state.offset
-    local x = (dimen and dimen.x or 0) + (off and off.x or 0)
-    local y = (dimen and dimen.y or 0) + (off and off.y or 0)
-
-    -- visible_area is the FULL engine viewport (diagnostics proved 1272x1696
-    -- on screen), NOT the text block. crengine insets the actual text by the
-    -- page margins converted with Screen:scaleBySize() (readertypeset.lua:541).
-    -- Inset by those margins so the decorative wallpaper in the margin bands
-    -- stays outside the refresh rectangle; a few pixels of slack protects
-    -- edge glyphs and anti-aliasing.
-    local um = inst and inst.ui and inst.ui.typeset and inst.ui.typeset.unscaled_margins
-    local mh = (type(um) == "table" and um[1]) or margin_h or 0
-    local mt = (type(um) == "table" and um[2]) or margin_t or 0
-    local mr = (type(um) == "table" and um[3]) or mh
-    local mb = (type(um) == "table" and um[4]) or margin_b or 0
-    local function px(v)
-        if Screen and type(Screen.scaleBySize) == "function" then
-            return Screen:scaleBySize(v)
-        end
-        return v
-    end
-    local pad = 4
-    local left, top, right, bottom = px(mh), px(mt), px(mr), px(mb)
-    x, y = x + left - pad, y + top - pad
-    w, h = w - left - right + 2 * pad, h - top - bottom + 2 * pad
-    if x < 0 or y < 0 then
-        w = w + math.min(x, 0)
-        h = h + math.min(y, 0)
-        x = math.max(x, 0)
-        y = math.max(y, 0)
-    end
-    local sw, sh = Screen:getWidth(), Screen:getHeight()
-    if x + w > sw then w = sw - x end
-    if y + h > sh then h = sh - y end
-    if w <= 0 or h <= 0 then return nil end
-    local ok, Geom = pcall(require, "ui/geometry")
-    if not ok or type(Geom) ~= "table" then return nil end
-    return Geom:new{ x = x, y = y, w = w, h = h }
-end
-
-local function installFixedBgRefreshHook()
-    if fixed_bg_hooks_installed then return true end
-    if type(UIManager) ~= "table" or type(UIManager.setDirty) ~= "function"
-        or type(UIManager._refresh) ~= "function" then
-        return false
-    end
-    -- Everything funnels through _refresh: setDirty (uimanager.lua:726),
-    -- _refresh_func_stack callbacks (1348), the "no refresh enqueued"
-    -- fallback (1357), and _refresh_stack collision merging (1265).
-    -- Clipping here catches all of them in one place.
-    local stock_refresh = UIManager._refresh
-    UIManager._refresh = function(self, mode, region, dither)
-        if not fixedBgActive() then
-            return stock_refresh(self, mode, region, dither)
-        end
-        local sw, sh = Screen:getWidth(), Screen:getHeight()
-        local fullscreen = not region or (region.w and region.h
-            and region.w >= sw and region.h >= sh)
-        if fullscreen and fixedBgReaderOnly()
-            and (mode == "partial" or mode == "ui"
-                or mode == "flashui" or mode == "flashpartial") then
-            local text_region = fixedBgTextRegion()
-            if text_region then
-                region = text_region
-                mode = "ui"
-                fixed_bg_clipped_count = fixed_bg_clipped_count + 1
-                fixed_bg_no_promote_count = fixed_bg_no_promote_count + 1
-                fixed_bg_last_refresh = string.format("ui · %s×%s @(%s,%s)",
-                    tostring(region.w), tostring(region.h),
-                    tostring(region.x), tostring(region.y))
-            end
-        end
-        if mode == "partial" then
-            local rate = self.FULL_REFRESH_COUNT
-            self.FULL_REFRESH_COUNT = 0
-            local result = stock_refresh(self, mode, region, dither)
-            self.FULL_REFRESH_COUNT = rate
-            fixed_bg_no_promote_count = fixed_bg_no_promote_count + 1
-            fixed_bg_last_refresh = string.format("partial · %s×%s @(%s,%s)",
-                tostring(region and region.w or sw), tostring(region and region.h or sh),
-                tostring(region and region.x or 0), tostring(region and region.y or 0))
-            return result
-        end
-        if fullscreen and mode == "full" then
-            fixed_bg_last_refresh = "full · 整屏（洗屏）"
-        end
-        return stock_refresh(self, mode, region, dither)
-    end
-    fixed_bg_hooks_installed = true
-    return true
-end
-
 -- Exposed for the runtime stub test / external diagnostics.
 _G.ThemeSuiteInstallUiLayerHooks = installUiLayerHooks
 _G.ThemeSuiteUiLayerStatus = function()
     return ui_hooks_status, ui_bg_paint_count, ui_mask_count, ui_bg_last_error,
         ui_post_count
-end
-_G.ThemeSuiteFixedBgStatus = function()
-    return fixed_bg_enabled, fixed_bg_hooks_installed,
-        fixed_bg_clipped_count, fixed_bg_no_promote_count, fixed_bg_last_refresh
 end
 
 -- crengine applies the background image PER DOCUMENT. Besides our own
@@ -1903,7 +1747,7 @@ end
 local function installUnderlinePatch()
     if underline_patched then return true end
     -- package.path includes every enabled plugin's directory, so this resolves
-    -- to pagegrid.lua (or its already-loaded cached table).
+    -- to fulltextunderline's pagegrid.lua (or its already-loaded cached table).
     local ok, PageGrid = pcall(require, "pagegrid")
     if not ok or type(PageGrid) ~= "table" or type(PageGrid.paint) ~= "function" then
         return false
@@ -1934,7 +1778,7 @@ local function installUnderlinePatch()
 end
 
 local function redrawUnderline(self)
-    -- Plugins don't receive broadcastEvent. The pagegrid module
+    -- Plugins don't receive broadcastEvent. The unmodified underline plugin
     -- already exposes requestReaderViewRedraw, which invalidates its cache and
     -- marks the ReaderView dirty on the next tick.
     local ftu = self.ui and self.ui.fulltext_underline
@@ -1959,8 +1803,8 @@ local function refreshAll()
     UIManager:broadcastEvent(Event:new("RedrawCurrentPage"))
     UIManager:setDirty("all", "full")
     -- ApplyStyleSheet re-lays out the document and can DISCARD the
-    -- engine-level background image we set earlier (reflow can overwrite
-    -- it). That is exactly
+    -- engine-level background image we set earlier (custombg.koplugin
+    -- documents the same "overwritten by reflow" behaviour). That is exactly
     -- why "pick a theme, then tap something else" was needed to make the
     -- background show up. Re-apply AFTER the re-layout, on the next UI tick,
     -- plus a short delayed safety net for the first repaint after the menu
@@ -2044,27 +1888,6 @@ function ThemeSuite:setColorEink(value)
             and _("彩墨屏：背景图与正文改为彩色原生绘制；想看到彩色背景图请把背景色设为「透明」。")
             or _("黑白屏：回到 16 级灰阶 + UI 层文字蒙版（无残影）。"), 5)
     end, "apply color eink switch")
-end
-
--- v3.32: pin the decorative wallpaper by limiting page-turn refreshes to the
--- text viewport. Only effective in B&W text-book (UI-layer) mode.
-function ThemeSuite:setFixedBg(value)
-    value = value == true
-    if value == fixed_bg_enabled then return end
-    fixed_bg_enabled = value
-    suite_settings:saveSetting(FIXED_BG_KEY, value)
-    safeFlush(suite_settings, "suite settings")
-    installFixedBgRefreshHook()
-    defer(function()
-        -- One explicit full refresh pins the wallpaper and zeroes
-        -- UIManager.refresh_count; the next page turns stay static.
-        UIManager:setDirty("all", "full")
-        notify(value
-            and (fixedBgActive()
-                and _("固定背景图已开启：翻页只刷新文字区，文字框外背景图保持静止；积残影时手动全刷一次即可清屏。")
-                or _("固定背景图已勾选：仅在「文字书模式」且未勾「彩墨屏」时生效。"))
-            or _("已关闭固定背景图：恢复整屏刷新。"), 5)
-    end, "apply fixed bg switch")
 end
 
 function ThemeSuite:applyTheme(theme, quiet)
@@ -2808,7 +2631,6 @@ function ThemeSuite:init()
     self.ui.menu:registerToMainMenu(self)
     installUnderlinePatch()
     installUiLayerHooks()
-    installFixedBgRefreshHook()
     -- Apply the saved background once the reader is ready.
     self:onReaderReady()
 end
@@ -2851,12 +2673,12 @@ end
 -- TextWidget, whose `_is_empty` path draws nothing at all while the row stays
 -- tappable. That is exactly the "blank but clickable first row" symptom.
 -- Numbering also makes every row identifiable even if a theme has no label.
--- v3.30: inline "§<hex> … §r" colour syntax in TextWidget. When available,
--- TouchMenu
+-- v3.30: appearance.koplugin patches TextWidget with an inline "§<hex> …
+-- §r" colour syntax (ui/font_color.lua). When that patch is loaded, TouchMenu
 -- rows are rendered through the very same TextWidget, so the preset name can
 -- be drawn in its OWN font colour -- "太阳雨标题就是蓝色字 / 复古就是黑字".
--- Detect it instead of depending on it: string.dump of updateSize contains
--- the private "_color_segments" cache marker.
+-- Detect it instead of depending on it: string.dump of the patched
+-- updateSize contains appearance's private "_color_segments" cache marker.
 -- Without the patch we must NOT emit § markers (they would show as garbage),
 -- so fall back to a plain "（蓝字·米白底）" description.
 local function inlineColorSupported()
@@ -3073,11 +2895,6 @@ function ThemeSuite:showDiagnostics()
         T(_("页面模式设置：%1；有效模式：%2"), page_mode, self:effectivePageMode()),
         T(_("设备类型：%1"), color_eink_enabled
             and _("彩墨屏（彩色原生绘制）") or _("黑白屏（16 级灰阶 + UI 层蒙版）")),
-        T(_("固定背景图：%1（%2）"), fixed_bg_enabled and _("开") or _("关"),
-            fixedBgActive() and _("生效中：文字区灰阶局部刷新") or _("未生效：需文字书 + 黑白屏")),
-        T(_("固定背景图刷新统计：裁整屏 %1 次 · 降波形 %2 次 · 最近：%3"),
-            tostring(fixed_bg_clipped_count), tostring(fixed_bg_no_promote_count),
-            fixed_bg_last_refresh),
         T(_("图片铺满方式：%1；UI 层背景：%2"),
             page_fit == "stretch" and _("拉伸铺满") or _("不变形（可能留白）"),
             ui_bg_enabled and _("开") or _("关")),
@@ -3119,7 +2936,7 @@ end
 -- default page mode. Saved ("我的主题") themes are kept.
 function ThemeSuite:confirmResetToDefaults()
     UIManager:show(ConfirmBox:new{
-        text = _("重置为默认设置？\n\n当前主题回到「黑白·常规」，清除背景图、字体色/背景色自定义、下划线色自定义、页面模式与边距覆盖；页面模式回到「文字书」，彩墨屏与固定背景图开关一并清掉。同时删除插件写入 KOReader 原生设置的 cre_background_image，避免关插件后背景残留。\n\n⚠️ 关闭或禁用插件前请务必先执行一次本重置。「我的主题」里保存的主题不会删除。"),
+        text = _("重置为默认设置？\n\n当前主题回到「黑白·常规」，清除背景图、字体色/背景色自定义、下划线色自定义、页面模式与边距覆盖；页面模式回到「文字书」，彩墨屏开关一并清掉。同时删除插件写入 KOReader 原生设置的 cre_background_image，避免关插件后背景残留。\n\n⚠️ 关闭或禁用插件前请务必先执行一次本重置。「我的主题」里保存的主题不会删除。"),
         ok_text = _("重置"),
         ok_callback = function()
             defer(function() self:resetToDefaults() end, "reset to defaults")
@@ -3245,7 +3062,7 @@ function ThemeSuite:addToMainMenu(menu_items)
                         end,
                     },
                     {
-                        text = _("关闭下划线改色（回原版灰度）"),
+                        text = _("关闭联动（回原版灰度）"),
                         radio = true,
                         checked_func = function()
                             return underline_mode == "off"
@@ -3323,19 +3140,6 @@ function ThemeSuite:addToMainMenu(menu_items)
                     refreshMenuItem(touchmenu_instance)
                 end,
             },
-            -- v3.32: B&W-only optional static wallpaper. Narrow page-turn
-            -- dirty rect to the text viewport so the decorative border never
-            -- ripples or black-flashes. Off by default (zero change for
-            -- existing installs).
-            {
-                text = _("固定背景图（仅文字区刷新）"),
-                checked_func = function() return fixed_bg_enabled end,
-                check_callback_updates_menu = true,
-                callback = function(touchmenu_instance)
-                    self:setFixedBg(not fixed_bg_enabled)
-                    refreshMenuItem(touchmenu_instance)
-                end,
-            },
             -- v3.29: device class. On colour e-ink (BBRGB32) the v3.21
             -- grayscale pipeline turns the wallpaper AND the page grey, so
             -- this switch routes to the colour-capable engine path instead.
@@ -3361,7 +3165,7 @@ function ThemeSuite:addToMainMenu(menu_items)
             {
                 text = _("说明"),
                 callback = function()
-                    notify(_("阅读背景自包含：字体色/背景色/背景图/下划线色/边距/页面模式均可单独设置，应用即为全局默认。背景色与背景图叠加顺序：背景图在底层，CSS 背景色在上层；想让两者同时可见，把背景色设成半透明（#RRGGBBAA，如 #0066FF59）或 transparent。边距三项独立可调，上限 400（自带菜单只到 140），随保存的主题一起恢复。页面模式就是顶层「文字书模式」勾选项：勾选＝文字书（UI 层背景图 + 恢复保存的边距），不勾选＝漫画整页图片（自动关 UI 层、边距运行时归零、注入整页图片 CSS，文字书边距不会被改掉，切回来自动恢复）。看漫画时不要勾选，否则整页图会被文字蒙版退化成单色。背景图路径同样随主题保存，并写入 KOReader 原生 cre_background_image，换书/重开书不会再丢。「我的主题」点一下应用、长按确认删除。v3.29：彩墨屏请勾选顶层「彩墨屏」，此时背景图与正文走彩色原生绘制；黑白屏不要勾选，否则会失去无残影效果；想看到彩色背景图请把背景色设为「透明」。v3.31：显示名「阅读背景」；「预设背景色主题」共 18 套（8 套保留 + 赤橙黄绿青蓝紫黑白灰 10 个色系往后延伸），点选时菜单标题会显示该套的字体色（内联着色可用时真染色，否则显示「蓝字·米白底」这类说明）；字体色/背景色/下划线色共用一套统一色板，含 10 个色系色卡组；书页背景图白天夜间共用一张，只需「选择背景图…」与「清除背景图」。⚠️ 关闭或禁用插件前，请先点菜单第一项「重置为默认设置…」，否则原生背景图与边距设置会残留。v3.32：「固定背景图（仅文字区刷新）」勾上后翻页只以非闪灰阶局部刷新文字区，文字框外背景图保持静止；仅在文字书 + 黑白屏生效，换章或手动全刷仍会整屏刷一次清残影。"), 14)
+                    notify(_("阅读背景自包含：字体色/背景色/背景图/下划线色/边距/页面模式均可单独设置，应用即为全局默认。背景色与背景图叠加顺序：背景图在底层，CSS 背景色在上层；想让两者同时可见，把背景色设成半透明（#RRGGBBAA，如 #0066FF59）或 transparent。边距三项独立可调，上限 400（自带菜单只到 140），随保存的主题一起恢复。页面模式就是顶层「文字书模式」勾选项：勾选＝文字书（UI 层背景图 + 恢复保存的边距），不勾选＝漫画整页图片（自动关 UI 层、边距运行时归零、注入整页图片 CSS，文字书边距不会被改掉，切回来自动恢复）。看漫画时不要勾选，否则整页图会被文字蒙版退化成单色。背景图路径同样随主题保存，并写入 KOReader 原生 cre_background_image，换书/重开书不会再丢。「我的主题」点一下应用、长按确认删除。正文横线插件无需改动，关闭联动即回原版灰度。v3.29：彩墨屏请勾选顶层「彩墨屏」，此时背景图与正文走彩色原生绘制；黑白屏不要勾选，否则会失去无残影效果；想看到彩色背景图请把背景色设为「透明」。v3.31：显示名「阅读背景」；「预设背景色主题」共 18 套（8 套保留 + 赤橙黄绿青蓝紫黑白灰 10 个色系往后延伸），点选时菜单标题会显示该套的字体色（外观补丁可用时真染色，否则显示「蓝字·米白底」这类说明）；字体色/背景色/下划线色共用一套统一色板，含 10 个色系色卡组；书页背景图白天夜间共用一张，只需「选择背景图…」与「清除背景图」。⚠️ 关闭或禁用插件前，请先点菜单第一项「重置为默认设置…」，否则原生背景图与边距设置会残留。"), 14)
                 end,
             },
         },

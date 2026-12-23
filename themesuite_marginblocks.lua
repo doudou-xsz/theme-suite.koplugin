@@ -15,7 +15,7 @@ v3.22 档位（按实机反馈重做），v3.28 只放宽上限：
     因此不再需要菜单里独立的「精确输入（数字）」入口。
 注意：本文件被 main.lua 用 pcall(require) 守卫加载，模块名特意加了
 "themesuite_" 前缀 —— pluginloader.lua 会把所有插件目录塞进 package.path，
-裸模块名（如 "presets"）可能发生模块名撞车（v3.12 的坑）。
+裸模块名（如 "presets"）会和别的插件撞 package.loaded 缓存（v3.12 的坑）。
 
 `gettext` 的 `_` 是翻译函数，循环变量一律用 _i / _j（v3.9 crash.log 实证）。
 ]]
