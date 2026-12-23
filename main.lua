@@ -1,5 +1,5 @@
 --[[
-Theme Suite (阅读背景)  v3.32 — self-contained
+Theme Suite (阅读背景)  v3.40 — self-contained
 ===============================================
 One tap applies a coordinated theme: book text color + page background color
 + a single user-chosen background image + underline color + page margins
@@ -352,6 +352,9 @@ local COLOR_EINK_KEY = "color_eink"
 -- narrowing page-turn refreshes to the text viewport. Global switch, not part
 -- of a theme snapshot; default false so existing installs are untouched.
 local FIXED_BG_KEY = "fixed_bg"
+-- v3.40: opt-in precise replay of a custom status bar plugin's own
+-- geometry. Default OFF so the confirmed v3.38 path stays untouched.
+local BAR_REGION_KEY = "bar_region"
 
 -- Underline color policy (global, stored in settings/theme_suite.lua):
 --   "follow_font" -> current theme's font color (fg)
@@ -394,7 +397,7 @@ local COMIC_SCOPE_KEY = "comic_scope"
 -- NOT here: "重置为默认设置" must never delete themes the user saved.
 local RESETTABLE_KEYS = {
     CURRENT_THEME_KEY, BG_IMAGE_KEY, BG_IMAGE_NIGHT_KEY, BG_REFRESH_KEY, UI_BG_KEY,
-    COLOR_EINK_KEY, FIXED_BG_KEY,
+    COLOR_EINK_KEY, FIXED_BG_KEY, BAR_REGION_KEY,
     UNDERLINE_MODE_KEY, UNDERLINE_HEX_KEY,
     TEXT_COLOR_MODE_KEY, TEXT_COLOR_HEX_KEY,
     BG_COLOR_MODE_KEY, BG_COLOR_HEX_KEY,
@@ -680,6 +683,7 @@ local ui_bg_enabled = true
 -- background image to crengine and let it draw colour content natively.
 local color_eink_enabled = false
 local fixed_bg_enabled = false
+local bar_region_enabled = false
 local underline_mode = "follow_font"
 local underline_hex = nil
 local text_color_mode = "theme"
@@ -773,6 +777,7 @@ local function loadState()
     -- the v3.21 no-ghosting pipeline.
     color_eink_enabled = suite_settings:readSetting(COLOR_EINK_KEY) == true
     fixed_bg_enabled = suite_settings:readSetting(FIXED_BG_KEY) == true
+    bar_region_enabled = suite_settings:readSetting(BAR_REGION_KEY) == true
     -- v3.27: the UI-layer wallpaper is no longer an independent switch.
     -- Text books paint it in the UI layer (no ghosting) UNLESS this is a
     -- colour panel (v3.29), where crengine must draw colour natively.
@@ -1377,7 +1382,7 @@ local function installUiLayerHooks(_)
     return installReaderViewHooks()
 end
 
--- v3.32: optional "固定背景图（仅文字区刷新）" mode for B&W Kindle.
+-- v3.32/v3.33: optional "固定背景图（仅文字区刷新）" mode.
 --
 -- Kindle's e-ink controller only drives the dirty rectangle. KOReader's
 -- page-turn calls `UIManager:setDirty(self.view.dialog, "partial")` WITHOUT a
@@ -1400,13 +1405,72 @@ end
 -- Explicit full refreshes (settings changes, manual full refresh, chapter
 -- boundaries) are deliberately left alone: they wash out accumulated
 -- ghosting, and the next pages stay static again.
+-- v3.33: on a Kaleido colour panel, crengine's colour path sets
+-- dialog.dithered whenever there are colour highlights or >=7.5% image
+-- coverage (readerview.lua:265,279). UIManager:_repaint re-infects every
+-- queued refresh's dither flag from that widget hint (uimanager.lua:1357),
+-- and framebuffer_mxcfb.lua:362 promotes dithered ui/partial updates to
+-- GLRC16/GCC16 + CFA_PROCESSING_FLAG, which are FORCED to UPDATE_MODE_FULL
+-- (line 409) and ripple the whole screen. So we additionally clamp dither
+-- at the very last framebuffer entry point (refreshUIImp), leaving explicit
+-- full refreshes untouched so chapter boundaries / manual full refreshes
+-- still paint the colour wallpaper correctly.
+-- v3.35~v3.37 were dead ends: they tried to protect the status bar by
+-- heuristics on WHERE to clip (UIManager._refresh, then framebuffer *Imp,
+-- then guessing top/bottom "status bands"). The v3.37 band split even
+-- broke the text-region water ripple that v3.33 had confirmed working.
+-- Root cause: UIManager._refresh MERGES colliding refreshes into one
+-- `combined` Geom (uimanager.lua:1265), so the footer's small rectangle
+-- is gone before the framebuffer sees it; `update_mode()` also keeps the
+-- stronger mode (partial > ui).
+-- v3.38 goes back to the v3.33 clipping path (the one confirmed on device:
+-- "彩色也成功了。只有文字区域刷新") and fixes the status bar WITHOUT
+-- touching that path: while _refresh is still seeing the ORIGINAL small
+-- rectangles, record them; after _repaint has drained the queue, drive
+-- those exact rectangles once more with the same non-REAGL `ui` waveform.
+-- No guessed bands, no extra wallpaper area driven, no dither hint.
+-- v3.39: one gap remained. kindlelikebar registers a view module
+-- (view.view_modules["kindlelikebar"]) whose paintTo() stores each of its
+-- three text slots' REAL rectangles in widget.geometry[key] = {x,y,w,h},
+-- but its repaint() only calls setDirty(view.dialog, "ui") with NO region.
+-- The v3.38 recorder therefore never sees those rectangles; the slots only
+-- got driven by piggybacking on another regional refresh in the same tick.
+-- v3.39 reads that geometry right after stock _repaint (paintTo has already
+-- run) and pushes the exact rectangles through the SAME dedup/replay path.
+-- Optional by construction: absent / disabled plugin changes nothing, and
+-- the confirmed v3.33 clipping + v3.38 replay paths are untouched.
+-- v3.40 hardening after a device restart on v3.39: that version drove 3
+-- extra `Screen:refreshUI` ioctls on EVERY repaint, and its new geometry
+-- reader ran inside UIManager._repaint with no exception barrier. Both are
+-- now gone: an opt-in switch (default OFF) gates the feature, the feature
+-- only fires when NO other regional refresh happened in that tick (so the
+-- common case is byte-for-byte v3.38 behaviour), all external reads and
+-- driver calls sit behind pcall, coordinates are integer-clamped, and
+-- rectangles overlapping the already-driven text viewport are skipped.
 local fixed_bg_hooks_installed = false
 local fixed_bg_clipped_count = 0
 local fixed_bg_no_promote_count = 0
+local fixed_bg_dither_suppress_count = 0
+local fixed_bg_region_pass_count = 0
+local fixed_bg_status_flush_count = 0
+local fixed_bg_status_region_count = 0
+local fixed_bg_bar_flush_count = 0
+local fixed_bg_bar_region_count = 0
+local fixed_bg_bar_error = "无"
+local fixed_bg_skip_bar_flush = false
 local fixed_bg_last_refresh = "（无）"
 
+local pending_status_regions = {}
+local STATUS_REGION_LIMIT = 12
+-- v3.39: optional coupling to kindlelikebar's own paintTo bookkeeping.
+local KINDLEBAR_MODULE = "kindlelikebar"
+local KINDLEBAR_SLOTS = { "top", "bottom_left", "bottom_right" }
+
 local function fixedBgActive()
-    return fixed_bg_enabled and ui_bg_enabled and type(UIManager) == "table"
+    -- v3.33: colour e-ink no longer disqualifies this switch. In colour mode
+    -- the text viewport is still a well-defined rectangle and the clipped,
+    -- undithered "ui" refresh keeps the decorative wallpaper outside it still.
+    return fixed_bg_enabled and page_mode == "text" and type(UIManager) == "table"
 end
 
 -- Only narrow refreshes while the reader surface itself is the only window on
@@ -1471,22 +1535,152 @@ local function fixedBgTextRegion()
     return Geom:new{ x = x, y = y, w = w, h = h }
 end
 
+-- v3.39: single dedup/limit entry for both the generic v3.38 recorder and
+-- the kindlelikebar geometry reader. `from_bar` only splits the diagnostics
+-- counters; both kinds are driven with the exact same non-REAGL `ui` waveform.
+local function pushStatusRegion(x, y, w, h, from_bar)
+    if #pending_status_regions >= STATUS_REGION_LIMIT then return false end
+    local key = string.format("%s:%s:%s:%s", tostring(x), tostring(y),
+        tostring(w), tostring(h))
+    for _i, item in ipairs(pending_status_regions) do
+        if item.key == key then return false end
+    end
+    pending_status_regions[#pending_status_regions + 1] = {
+        key = key, x = x, y = y, w = w, h = h, from_bar = from_bar == true,
+    }
+    if from_bar then
+        fixed_bg_bar_region_count = fixed_bg_bar_region_count + 1
+    else
+        fixed_bg_status_region_count = fixed_bg_status_region_count + 1
+    end
+    return true
+end
+
+-- v3.39/v3.40: kindlelikebar paints three slots at the very end of
+-- ReaderView:paintTo() and records their rectangles while doing so. Read
+-- them AFTER repaint (so geometry reflects the frame just drawn).
+-- v3.40: every external value is type-checked and every coordinate is
+-- integer-clamped before it can reach the EPDC ioctl; rectangles that
+-- overlap the text viewport are skipped (that area was just driven).
+local function collectKindleBarRegions(sw, sh)
+    local inst = ThemeSuite.instance
+    local view = inst and inst.ui and inst.ui.view
+    local modules = view and view.view_modules
+    if type(modules) ~= "table" then return 0 end
+    local bar = modules[KINDLEBAR_MODULE]
+    if type(bar) ~= "table" or type(bar.geometry) ~= "table" then return 0 end
+    local plug = bar.plugin
+    if type(plug) ~= "table" or type(plug.isEnabled) ~= "function" then return 0 end
+    local ok, enabled = pcall(plug.isEnabled, plug)
+    if not ok or not enabled then return 0 end
+    local ox = view.dimen and view.dimen.x or 0
+    local oy = view.dimen and view.dimen.y or 0
+    if type(ox) ~= "number" then ox = 0 end
+    if type(oy) ~= "number" then oy = 0 end
+    local tr = fixedBgTextRegion()
+    local n = 0
+    for _i, key in ipairs(KINDLEBAR_SLOTS) do
+        local r = bar.geometry[key]
+        if type(r) == "table" and type(r.w) == "number" and type(r.h) == "number"
+            and type(r.x or 0) == "number" and type(r.y or 0) == "number"
+            and r.w > 0 and r.h > 0 then
+            local x = math.floor(math.max(0, (r.x or 0) + ox))
+            local y = math.floor(math.max(0, (r.y or 0) + oy))
+            local w = math.floor(r.w)
+            local h = math.floor(r.h)
+            if x + w > sw then w = sw - x end
+            if y + h > sh then h = sh - y end
+            local overlaps_text = tr and x < tr.x + tr.w and tr.x < x + w
+                and y < tr.y + tr.h and tr.y < y + h
+            if w > 0 and h > 0 and not overlaps_text
+                and pushStatusRegion(x, y, w, h, true) then
+                n = n + 1
+            end
+        end
+    end
+    return n
+end
+
+-- v3.38: remember the ORIGINAL small rectangles while they still exist.
+-- Called from the _refresh hook BEFORE stock _refresh can merge them into
+-- a full-screen `combined` Geom. Full-screen rectangles are ignored on
+-- purpose: those are the page turns we clip to the text region anyway.
+local function recordStatusRegion(region, sw, sh)
+    if type(region) ~= "table" or not region.w or not region.h then return end
+    -- A status bar band is often FULL WIDTH but only a few dozen pixels
+    -- tall; only ignore a rectangle that covers BOTH axes.
+    if region.w >= sw and region.h >= sh then return end
+    -- Ignore the text viewport itself: our own clipped region travels through
+    -- _refresh again on UIManager's collision recursion, and replaying it
+    -- would be pointless (the queue already drives it).
+    local tr = fixedBgTextRegion()
+    if tr and region.x <= tr.x and region.y <= tr.y
+        and region.x + region.w >= tr.x + tr.w
+        and region.y + region.h >= tr.y + tr.h then
+        return
+    end
+    pushStatusRegion(region.x or 0, region.y or 0, region.w, region.h, false)
+end
+
+-- v3.38: after the widgets have been repainted and UIManager has drained
+-- its refresh queue, drive the status bar's REAL rectangles with the same
+-- non-REAGL `ui` waveform. Omitting the dither hint means the Kaleido CFA
+-- promotion never fires. This is the ONLY extra screen area driven.
+local function flushStatusRegions()
+    -- v3.40: only opt in when nothing else was replayed this tick, so the
+    -- common case adds ZERO extra ioctls (exactly the v3.38 behaviour).
+    local sw, sh = Screen:getWidth(), Screen:getHeight()
+    local skip_bar = fixed_bg_skip_bar_flush
+    fixed_bg_skip_bar_flush = false
+    if bar_region_enabled and not skip_bar
+        and fixedBgActive() and fixedBgReaderOnly()
+        and #pending_status_regions == 0 then
+        local ok, err = pcall(collectKindleBarRegions, sw, sh)
+        if not ok then
+            fixed_bg_bar_error = tostring(err)
+            pending_status_regions = {}
+        end
+    end
+    local n, bar_n = 0, 0
+    if type(Screen) == "table" and type(Screen.refreshUI) == "function" then
+        for _i, r in ipairs(pending_status_regions) do
+            -- Never let a driver failure escape into UIManager's event loop.
+            local ok = pcall(Screen.refreshUI, Screen, r.x, r.y, r.w, r.h)
+            if ok then
+                n = n + 1
+                if r.from_bar then bar_n = bar_n + 1 end
+            else
+                fixed_bg_bar_error = "refreshUI failed"
+            end
+        end
+    end
+    pending_status_regions = {}
+    fixed_bg_status_flush_count = fixed_bg_status_flush_count + n
+    fixed_bg_bar_flush_count = fixed_bg_bar_flush_count + bar_n
+    return n
+end
+
 local function installFixedBgRefreshHook()
     if fixed_bg_hooks_installed then return true end
     if type(UIManager) ~= "table" or type(UIManager.setDirty) ~= "function"
         or type(UIManager._refresh) ~= "function" then
         return false
     end
-    -- Everything funnels through _refresh: setDirty (uimanager.lua:726),
-    -- _refresh_func_stack callbacks (1348), the "no refresh enqueued"
-    -- fallback (1357), and _refresh_stack collision merging (1265).
-    -- Clipping here catches all of them in one place.
+    -- v3.33/v3.32 clipping path, restored verbatim (confirmed working on
+    -- both B&W and colour panels). Narrow an uncoordinated full-screen
+    -- non-full refresh to the inset text viewport and use the non-REAGL
+    -- `ui` waveform; keep explicit `full` refreshes for washing ghosting.
     local stock_refresh = UIManager._refresh
     UIManager._refresh = function(self, mode, region, dither)
         if not fixedBgActive() then
             return stock_refresh(self, mode, region, dither)
         end
         local sw, sh = Screen:getWidth(), Screen:getHeight()
+        -- v3.38: capture small rectangles before stock _refresh merges them.
+        if region and fixedBgReaderOnly() then
+            recordStatusRegion(region, sw, sh)
+            fixed_bg_region_pass_count = fixed_bg_region_pass_count + 1
+        end
         local fullscreen = not region or (region.w and region.h
             and region.w >= sw and region.h >= sh)
         if fullscreen and fixedBgReaderOnly()
@@ -1516,8 +1710,40 @@ local function installFixedBgRefreshHook()
         end
         if fullscreen and mode == "full" then
             fixed_bg_last_refresh = "full · 整屏（洗屏）"
+            -- A full wash already drove the whole screen, including the bar.
+            fixed_bg_skip_bar_flush = true
         end
         return stock_refresh(self, mode, region, dither)
+    end
+    -- v3.38: replay the swallowed status bar rectangles AFTER repaint.
+    if type(UIManager._repaint) == "function" then
+        local stock_repaint = UIManager._repaint
+        UIManager._repaint = function(self)
+            local result = stock_repaint(self)
+            if fixedBgActive() and fixedBgReaderOnly() then
+                flushStatusRegions()
+            else
+                pending_status_regions = {}
+                fixed_bg_skip_bar_flush = false
+            end
+            return result
+        end
+    end
+    -- v3.33: last-line defence against Kaleido CFA promotion. _repaint
+    -- re-applies widget.dithered to every queued refresh right before
+    -- calling refresh_methods[mode](Screen, ...), so clamp dither at the
+    -- final UI framebuffer entry point. Explicit full refreshes bypass it
+    -- and stay colourful to paint the wallpaper.
+    local stock_refresh_ui_imp = type(Screen) == "table" and Screen.refreshUIImp
+    if type(stock_refresh_ui_imp) == "function" then
+        Screen.refreshUIImp = function(self, x, y, w, h, dither)
+            if dither and color_eink_enabled and fixedBgActive()
+                and fixedBgReaderOnly() then
+                dither = false
+                fixed_bg_dither_suppress_count = fixed_bg_dither_suppress_count + 1
+            end
+            return stock_refresh_ui_imp(self, x, y, w, h, dither)
+        end
     end
     fixed_bg_hooks_installed = true
     return true
@@ -1531,7 +1757,10 @@ _G.ThemeSuiteUiLayerStatus = function()
 end
 _G.ThemeSuiteFixedBgStatus = function()
     return fixed_bg_enabled, fixed_bg_hooks_installed,
-        fixed_bg_clipped_count, fixed_bg_no_promote_count, fixed_bg_last_refresh
+        fixed_bg_clipped_count, fixed_bg_no_promote_count, fixed_bg_last_refresh,
+        fixed_bg_dither_suppress_count, fixed_bg_region_pass_count,
+        fixed_bg_status_flush_count, fixed_bg_status_region_count,
+        fixed_bg_bar_flush_count, fixed_bg_bar_region_count, fixed_bg_bar_error
 end
 
 -- crengine applies the background image PER DOCUMENT. Besides our own
@@ -2046,8 +2275,10 @@ function ThemeSuite:setColorEink(value)
     end, "apply color eink switch")
 end
 
--- v3.32: pin the decorative wallpaper by limiting page-turn refreshes to the
--- text viewport. Only effective in B&W text-book (UI-layer) mode.
+-- v3.32/v3.33: pin the decorative wallpaper by limiting page-turn refreshes
+-- to the text viewport. Effective in text-book mode on both B&W and colour
+-- e-ink (on colour panels the text viewport is refreshed in grayscale, so
+-- keep the decorative artwork outside that rectangle).
 function ThemeSuite:setFixedBg(value)
     value = value == true
     if value == fixed_bg_enabled then return end
@@ -2061,10 +2292,25 @@ function ThemeSuite:setFixedBg(value)
         UIManager:setDirty("all", "full")
         notify(value
             and (fixedBgActive()
-                and _("固定背景图已开启：翻页只刷新文字区，文字框外背景图保持静止；积残影时手动全刷一次即可清屏。")
-                or _("固定背景图已勾选：仅在「文字书模式」且未勾「彩墨屏」时生效。"))
+                and (color_eink_enabled
+                    and _("固定背景图已开启：框外彩色背景图保持静止，文字区按灰阶局部刷新；文字区内的彩色字/高亮会变灰，建议装饰放在四周。积残影时手动全刷一次即可清屏。")
+                    or _("固定背景图已开启：翻页只刷新文字区，文字框外背景图保持静止；积残影时手动全刷一次即可清屏。"))
+                or _("固定背景图已勾选：仅在「文字书模式」下生效。"))
             or _("已关闭固定背景图：恢复整屏刷新。"), 5)
     end, "apply fixed bg switch")
+end
+
+
+-- v3.40: optional precise replay for a custom status bar plugin.
+function ThemeSuite:setBarRegion(value)
+    value = value == true
+    if value == bar_region_enabled then return end
+    bar_region_enabled = value
+    suite_settings:saveSetting(BAR_REGION_KEY, value)
+    safeFlush(suite_settings, "suite settings")
+    notify(value
+        and _("自定义栏精确补刷已开启：仅在本帧没有其它局部刷新时，按自定义状态栏插件记录的真实矩形补刷一次；不启用时与已验证的稳定行为完全一致。")
+        or _("自定义栏精确补刷已关闭：不再读取自定义状态栏插件的矩形。"), 5)
 end
 
 function ThemeSuite:applyTheme(theme, quiet)
@@ -3074,10 +3320,18 @@ function ThemeSuite:showDiagnostics()
         T(_("设备类型：%1"), color_eink_enabled
             and _("彩墨屏（彩色原生绘制）") or _("黑白屏（16 级灰阶 + UI 层蒙版）")),
         T(_("固定背景图：%1（%2）"), fixed_bg_enabled and _("开") or _("关"),
-            fixedBgActive() and _("生效中：文字区灰阶局部刷新") or _("未生效：需文字书 + 黑白屏")),
-        T(_("固定背景图刷新统计：裁整屏 %1 次 · 降波形 %2 次 · 最近：%3"),
+            fixedBgActive()
+                and (color_eink_enabled
+                    and _("生效中：框外彩色静止 · 文字区灰阶局部刷新")
+                    or _("生效中：文字区灰阶局部刷新"))
+                or _("未生效：需文字书模式")),
+        T(_("固定背景图刷新统计：裁整屏 %1 次 · 降波形 %2 次 · 抑彩刷 %3 次 · 放行局部 %4 次 · 补状态栏 %5 次（记录 %6）· 自定义栏 %7 次（%8 块）· 最近：%9"),
             tostring(fixed_bg_clipped_count), tostring(fixed_bg_no_promote_count),
+            tostring(fixed_bg_dither_suppress_count), tostring(fixed_bg_region_pass_count),
+            tostring(fixed_bg_status_flush_count), tostring(fixed_bg_status_region_count),
+            tostring(fixed_bg_bar_flush_count), tostring(fixed_bg_bar_region_count),
             fixed_bg_last_refresh),
+        T(_("自定义栏最近错误：%1"), fixed_bg_bar_error),
         T(_("图片铺满方式：%1；UI 层背景：%2"),
             page_fit == "stretch" and _("拉伸铺满") or _("不变形（可能留白）"),
             ui_bg_enabled and _("开") or _("关")),
@@ -3119,7 +3373,7 @@ end
 -- default page mode. Saved ("我的主题") themes are kept.
 function ThemeSuite:confirmResetToDefaults()
     UIManager:show(ConfirmBox:new{
-        text = _("重置为默认设置？\n\n当前主题回到「黑白·常规」，清除背景图、字体色/背景色自定义、下划线色自定义、页面模式与边距覆盖；页面模式回到「文字书」，彩墨屏与固定背景图开关一并清掉。同时删除插件写入 KOReader 原生设置的 cre_background_image，避免关插件后背景残留。\n\n⚠️ 关闭或禁用插件前请务必先执行一次本重置。「我的主题」里保存的主题不会删除。"),
+        text = _("重置为默认设置？\n\n当前主题回到「黑白·常规」，清除背景图、字体色/背景色自定义、下划线色自定义、页面模式与边距覆盖；页面模式回到「文字书」，彩墨屏、固定背景图与自定义栏精确补刷开关一并清掉。同时删除插件写入 KOReader 原生设置的 cre_background_image，避免关插件后背景残留。\n\n⚠️ 关闭或禁用插件前请务必先执行一次本重置。「我的主题」里保存的主题不会删除。"),
         ok_text = _("重置"),
         ok_callback = function()
             defer(function() self:resetToDefaults() end, "reset to defaults")
@@ -3349,6 +3603,17 @@ function ThemeSuite:addToMainMenu(menu_items)
                     refreshMenuItem(touchmenu_instance)
                 end,
             },
+            -- v3.40: opt-in, default OFF. Keeps the confirmed v3.38 path
+            -- as-is unless the user explicitly needs a standalone custom bar.
+            {
+                text = _("自定义栏精确补刷（默认关）"),
+                checked_func = function() return bar_region_enabled end,
+                check_callback_updates_menu = true,
+                callback = function(touchmenu_instance)
+                    self:setBarRegion(not bar_region_enabled)
+                    refreshMenuItem(touchmenu_instance)
+                end,
+            },
             -- v3.30: reset moved to the FIRST menu entry (see above).
             {
                 text = _("诊断：当前状态（背景图不见了先看这个）"),
@@ -3361,7 +3626,7 @@ function ThemeSuite:addToMainMenu(menu_items)
             {
                 text = _("说明"),
                 callback = function()
-                    notify(_("阅读背景自包含：字体色/背景色/背景图/下划线色/边距/页面模式均可单独设置，应用即为全局默认。背景色与背景图叠加顺序：背景图在底层，CSS 背景色在上层；想让两者同时可见，把背景色设成半透明（#RRGGBBAA，如 #0066FF59）或 transparent。边距三项独立可调，上限 400（自带菜单只到 140），随保存的主题一起恢复。页面模式就是顶层「文字书模式」勾选项：勾选＝文字书（UI 层背景图 + 恢复保存的边距），不勾选＝漫画整页图片（自动关 UI 层、边距运行时归零、注入整页图片 CSS，文字书边距不会被改掉，切回来自动恢复）。看漫画时不要勾选，否则整页图会被文字蒙版退化成单色。背景图路径同样随主题保存，并写入 KOReader 原生 cre_background_image，换书/重开书不会再丢。「我的主题」点一下应用、长按确认删除。v3.29：彩墨屏请勾选顶层「彩墨屏」，此时背景图与正文走彩色原生绘制；黑白屏不要勾选，否则会失去无残影效果；想看到彩色背景图请把背景色设为「透明」。v3.31：显示名「阅读背景」；「预设背景色主题」共 18 套（8 套保留 + 赤橙黄绿青蓝紫黑白灰 10 个色系往后延伸），点选时菜单标题会显示该套的字体色（内联着色可用时真染色，否则显示「蓝字·米白底」这类说明）；字体色/背景色/下划线色共用一套统一色板，含 10 个色系色卡组；书页背景图白天夜间共用一张，只需「选择背景图…」与「清除背景图」。⚠️ 关闭或禁用插件前，请先点菜单第一项「重置为默认设置…」，否则原生背景图与边距设置会残留。v3.32：「固定背景图（仅文字区刷新）」勾上后翻页只以非闪灰阶局部刷新文字区，文字框外背景图保持静止；仅在文字书 + 黑白屏生效，换章或手动全刷仍会整屏刷一次清残影。"), 14)
+                    notify(_("阅读背景自包含：字体色/背景色/背景图/下划线色/边距/页面模式均可单独设置，应用即为全局默认。背景色与背景图叠加顺序：背景图在底层，CSS 背景色在上层；想让两者同时可见，把背景色设成半透明（#RRGGBBAA，如 #0066FF59）或 transparent。边距三项独立可调，上限 400（自带菜单只到 140），随保存的主题一起恢复。页面模式就是顶层「文字书模式」勾选项：勾选＝文字书（UI 层背景图 + 恢复保存的边距），不勾选＝漫画整页图片（自动关 UI 层、边距运行时归零、注入整页图片 CSS，文字书边距不会被改掉，切回来自动恢复）。看漫画时不要勾选，否则整页图会被文字蒙版退化成单色。背景图路径同样随主题保存，并写入 KOReader 原生 cre_background_image，换书/重开书不会再丢。「我的主题」点一下应用、长按确认删除。v3.29：彩墨屏请勾选顶层「彩墨屏」，此时背景图与正文走彩色原生绘制；黑白屏不要勾选，否则会失去无残影效果；想看到彩色背景图请把背景色设为「透明」。v3.31：显示名「阅读背景」；「预设背景色主题」共 18 套（8 套保留 + 赤橙黄绿青蓝紫黑白灰 10 个色系往后延伸），点选时菜单标题会显示该套的字体色（内联着色可用时真染色，否则显示「蓝字·米白底」这类说明）；字体色/背景色/下划线色共用一套统一色板，含 10 个色系色卡组；书页背景图白天夜间共用一张，只需「选择背景图…」与「清除背景图」。⚠️ 关闭或禁用插件前，请先点菜单第一项「重置为默认设置…」，否则原生背景图与边距设置会残留。v3.32/v3.33：「固定背景图（仅文字区刷新）」勾上后翻页只以非闪灰阶局部刷新文字区，文字框外背景图保持静止；文字书模式下黑白屏与彩墨屏均可用，彩墨屏彩色模式下文字区内的彩色字与高亮会变灰、建议装饰放在四周，换章或手动全刷仍会整屏刷一次清残影。v3.38：回到已验证成功的文字区裁区方案（上下状态带猜测已删除，不再扰乱文字区水波纹）；改为在 UIManager 合并之前记下状态栏的真实矩形，重绘完成后按原矩形补刷一次，时间/页数/进度条/自定义栏恢复更新且不动装饰外框，诊断里「补状态栏 N 次（记录 M）」可核对。v3.39：若装了自定义状态栏插件，会读取它绘制时记录的三个真实矩形（顶部时钟、底部页数、底部百分比）一并补刷，不再依赖同帧其它局部刷新搭车；未安装或已禁用时完全不介入，诊断里「自定义栏 N 次（M 块）」可核对。v3.40：该功能改为顶层独立开关「自定义栏精确补刷（默认关）」，只在本帧没有其它局部刷新时才补刷，且全程异常隔离、坐标取整、跳过与文字区重叠的矩形；不勾选时的行为与已验证稳定的 v3.38 完全一致。"), 14)
                 end,
             },
         },
