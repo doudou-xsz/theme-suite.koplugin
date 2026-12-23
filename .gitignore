@@ -1,0 +1,21 @@
+# Build / release artifacts
+*.zip
+dist/
+build/
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+*.bak
+*~
+Thumbs.db
+.DS_Store
+
+# Runtime / local data
+*.sdr/
+crash.log
+*.log
+*.tmp
+__pycache__/
+*.pyc
