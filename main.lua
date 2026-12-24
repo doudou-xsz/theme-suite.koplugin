@@ -87,12 +87,7 @@ local BUILTIN_PRESETS = {
 }
 local presets = BUILTIN_PRESETS
 
--- Same collision class as above: guard the one remaining plugin-local module.
-local ok_pagemode, PageMode = pcall(require, "pagemode")
-if not ok_pagemode or type(PageMode) ~= "table" or type(PageMode.probe) ~= "function" then
-    PageMode = { probe = function() return { comic = false, score = 0,
-        reason = "页面探测模块不可用，按文字书处理" } end }
-end
+-- Guard the plugin-local module against name collisions.
 local ok_marginblocks, MarginBlocksWidget = pcall(require, "themesuite_marginblocks")
 
 local ThemeSuite = WidgetContainer:extend{
@@ -518,29 +513,6 @@ local function currentUnderlineHex()
 end
 
 -- ------------------------------------------------------------ page mode --
--- KOReader has no "comic" flag for reflowable documents (getDocumentFormat()
--- says EPUB, getDocumentProps() carries only title/author/language). The soft
--- probe in pagemode.lua is consulted ONLY for the "auto" mode; the user can
--- always force "text" or "comic", and the choice is saved with the theme.
-function ThemeSuite:probeDocument()
-    local doc = self.ui and self.ui.document
-    if not doc then
-        return { comic = false, score = 0, reason = "未打开文档" }
-    end
-    -- getDocumentFileContent() is a crengine C call. pcall cannot protect
-    -- against a segfault if we hit it before loadDocument() or after close(),
-    -- which is possible during a book switch. Bail out early and don't cache.
-    if doc._loaded == false or doc._document == nil or doc.is_closed then
-        return { comic = false, score = 0, reason = "文档未就绪，按文字书处理" }
-    end
-    if self._probe_doc == doc and self._probe then return self._probe end
-    local ok, res = pcall(PageMode.probe, doc)
-    self._probe_doc = doc
-    self._probe = (ok and type(res) == "table" and res)
-        or { comic = false, score = 0, reason = "探测失败，按文字书处理" }
-    return self._probe
-end
-
 -- Decide the page mode ONCE, outside the stylesheet/render stack, and cache it.
 -- Never call document C APIs from getCssText, which runs on every book switch.
 function ThemeSuite:refreshEffectiveMode()
