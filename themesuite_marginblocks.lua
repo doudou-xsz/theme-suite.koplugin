@@ -3,21 +3,13 @@ MarginBlocksWidget — 仿 KOReader「前光」弹框的方块式边距选择器
 
 一个独立浮层里同时放 3 组方块（左右边距 / 上边距 / 下边距），每组：
     可点标题（当前值/上限） / 一排等份方块 / − ＋ 最小 最大
+上限 400，步长 10，0..400 等分 40 份间隔 -> 41 个刻度方块（含 0）。
+点标题数字弹出 SpinWidget 可精确输入任意整数（步长 1、长按 10）。
 点方块（或 − ＋ / 最小 / 最大）只改内存与显示，点「应用」一次性把 3 个值
 交给调用方，由调用方通过 KOReader 原生事件落盘，避免墨水屏每点一次就重排。
 
-v3.22 档位（按实机反馈重做），v3.28 只放宽上限：
-  * 上限 400 明写在标题栏和每行标题里（「左右边距：40 / 400」）；
-  * 步长 10，0..400 等分 40 份间隔 -> 41 个刻度方块（含 0），每块 10；
-    （v3.22 曾把上限压到 200 = 20 份 / 21 格，实机反馈极限背景图不够用）
-  * − / ＋ 每次只加减 10，方便微调（旧版一块 40、± 也是 40）；
-  * 点标题上的数字弹出 SpinWidget 可精确输入任意整数（步长 1、长按 10），
-    因此不再需要菜单里独立的「精确输入（数字）」入口。
-注意：本文件被 main.lua 用 pcall(require) 守卫加载，模块名特意加了
-"themesuite_" 前缀 —— pluginloader.lua 会把所有插件目录塞进 package.path，
-裸模块名（如 "presets"）可能发生模块名撞车（v3.12 的坑）。
-
-`gettext` 的 `_` 是翻译函数，循环变量一律用 _i / _j（v3.9 crash.log 实证）。
+模块名带 "themesuite_" 前缀，避免裸模块名撞车；循环变量不用 `_`
+（`gettext` 的翻译函数），一律用 _i / _j。
 ]]
 
 local Blitbuffer = require("ffi/blitbuffer")
@@ -77,8 +69,8 @@ function MarginBlocksWidget:init()
     self:build()
 end
 
--- v3.22: no rounding to `step` anymore. The number button allows exact
--- integer input (e.g. 7); the square bar simply shows the nearest tick.
+-- No rounding to `step`: the number button allows exact integer input
+-- (e.g. 7); the square bar simply shows the nearest tick.
 function MarginBlocksWidget:clamp(value)
     if type(value) ~= "number" then return 0 end
     value = math.floor(value)
@@ -119,10 +111,8 @@ end
 
 -- Only the value/label changes; no document re-layout until "应用".
 -- Header/bar are looked up from self.rows instead of being passed through
--- closures: `local bar = Widget:new{ callback = function() bar:update() end }`
--- would capture a *global* nil (the local isn't in scope on the right-hand
--- side yet). That was the v3.14 crash (crash (1).log, line 95, "attempt to
--- index local 'bar' (a nil value)").
+-- closures, so `local bar = Widget:new{ callback = function() bar:update() end }`
+-- cannot capture a global nil (the local is not yet in scope on the RHS).
 function MarginBlocksWidget:setValue(idx, value)
     self.values[idx] = self:clamp(value)
     local row = self.rows and self.rows[idx]
@@ -157,8 +147,7 @@ function MarginBlocksWidget:build()
     local span = VerticalSpan:new{ width = Size.span.vertical_default }
     for _i, spec in ipairs(SPECS) do
         local idx = _i
-        -- v3.22: the header IS a button. Tapping it opens exact numeric input,
-        -- so the separate "精确输入（数字）" menu entry is no longer needed.
+        -- The header is a button; tapping it opens exact numeric input.
         local header = Button:new{
             text = self:headText(idx),
             width = self.header_width,
