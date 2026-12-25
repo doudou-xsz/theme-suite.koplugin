@@ -1,5 +1,5 @@
 --[[
-Theme Suite (阅读背景)  v1.5.3 — self-contained
+Theme Suite (阅读背景)  v1.5.4-bg — self-contained (Kindle 测试版)
 ===============================================
 One tap applies a coordinated theme: book text colour + page background
 colour + a single user-chosen background image + underline colour + page
@@ -103,9 +103,15 @@ local CURRENT_THEME_KEY = "current_theme"
 local BG_IMAGE_KEY = "bg_image"          -- single chosen background image path
 local BG_IMAGE_NIGHT_KEY = "bg_image_night"  -- optional separate night image
 
-local BG_REFRESH_KEY = "bg_refresh_mode"
-
 local UI_BG_KEY = "ui_bg_enabled"
+
+-- v1.5.4-bg only: keep the wallpaper bands of the page frozen and refresh
+-- just the engine text block on page turns (text books, B&W and 彩墨屏 alike).
+-- Device-level switch, never saved inside a theme snapshot. The key matches
+-- the v1.32–v1.38 branch lineage; "fixed_bg_enabled" (the key used by the
+-- first 1.5.3-bg build) is still read once for a seamless upgrade.
+local FIXED_BG_KEY = "fixed_bg"
+local FIXED_BG_LEGACY_KEY = "fixed_bg_enabled"
 
 local COLOR_EINK_KEY = "color_eink"
 
@@ -145,8 +151,8 @@ local COMIC_SCOPE_KEY = "comic_scope"
 -- Keys describing the CURRENT appearance. SAVED_THEMES_KEY is deliberately
 -- NOT here: "重置为默认设置" must never delete themes the user saved.
 local RESETTABLE_KEYS = {
-    CURRENT_THEME_KEY, BG_IMAGE_KEY, BG_IMAGE_NIGHT_KEY, BG_REFRESH_KEY, UI_BG_KEY,
-    COLOR_EINK_KEY,
+    CURRENT_THEME_KEY, BG_IMAGE_KEY, BG_IMAGE_NIGHT_KEY, UI_BG_KEY,
+    COLOR_EINK_KEY, FIXED_BG_KEY, FIXED_BG_LEGACY_KEY,
     UNDERLINE_MODE_KEY, UNDERLINE_HEX_KEY,
     TEXT_COLOR_MODE_KEY, TEXT_COLOR_HEX_KEY,
     BG_COLOR_MODE_KEY, BG_COLOR_HEX_KEY,
@@ -400,6 +406,7 @@ local bg_image = nil
 local bg_image_night = nil
 local ui_bg_enabled = true
 local color_eink_enabled = false
+local fixed_bg_enabled = false
 local underline_mode = "follow_font"
 local underline_hex = nil
 local text_color_mode = "theme"
@@ -476,6 +483,11 @@ local function loadState()
     comic_overlap = false       -- never touch KOReader's native footer setting
     comic_scope = "all"         -- "comic" means comic, no probe can veto it
     color_eink_enabled = suite_settings:readSetting(COLOR_EINK_KEY) == true
+    local fixed_saved = suite_settings:readSetting(FIXED_BG_KEY)
+    if fixed_saved == nil then
+        fixed_saved = suite_settings:readSetting(FIXED_BG_LEGACY_KEY)
+    end
+    fixed_bg_enabled = fixed_saved == true
     ui_bg_enabled = deriveUiBgEnabled()
 end
 loadState()
@@ -983,6 +995,189 @@ end
 
 local function installUiLayerHooks(_)
     return installReaderViewHooks()
+end
+
+-- ----------------------------- fixed background (B&W and colour panels) --
+-- Branch-only feature (v1.32 → v1.33 → here): "hold the wallpaper still".
+-- On a page turn KOReader asks for a full-screen "partial" refresh and every
+-- Nth partial is promoted to a flashing full refresh, so a decorative frame
+-- around the text block ripples along with the glyphs. While this switch is
+-- on, a full-screen page-turn request is narrowed to the engine text viewport
+-- (inset by the real page margins) and its waveform downgraded to "ui", which
+-- Kindle maps to a non-REAGL partial driving only the clipped rectangle.
+--
+-- Colour (Kaleido) panels: crengine sets dialog.dithered whenever there are
+-- colour highlights or >=7.5% image coverage; UIManager:_repaint re-infects
+-- every queued refresh from that hint, and framebuffer_mxcfb promotes a
+-- dithered ui/partial update to GLRC16/GCC16 + CFA_PROCESSING_FLAG, which are
+-- forced to UPDATE_MODE_FULL and ripple the whole screen. So dither is also
+-- clamped at the last framebuffer entry point (refreshUIImp). Explicit full
+-- refreshes stay untouched and keep painting the colour wallpaper.
+--
+-- Deliberately NOT done: catching the status bar / footer rectangles and
+-- replaying them after _repaint (the v3.38 experiment). That extra pass drives
+-- screen regions outside the page-turn path, and on device it is the build that
+-- rebooted the whole Kindle. Only the page-turn path is touched here: a footer
+-- that draws its own small rectangle goes through _refresh unclipped, so it
+-- still updates on its own schedule; it just does not follow the page turn.
+local fixed_bg_hooks_installed = false
+-- Internal counters, exported through _G.ThemeSuiteFixedBgStatus for
+-- troubleshooting only; deliberately not a menu entry.
+local fixed_bg_clipped_count = 0
+local fixed_bg_dither_suppress_count = 0
+
+-- Colour panels are welcome here: page_mode == "text" is the only gate, so
+-- 彩墨屏 + 文字书 works too. What changes on colour is the dither clamp below.
+local function fixedBgActive()
+    return fixed_bg_enabled and page_mode == "text" and type(UIManager) == "table"
+end
+
+-- Only narrow refreshes while the reader surface is the sole window on the
+-- stack: a menu / dialog / keyboard on top needs its own full refresh.
+local function fixedBgReaderOnly()
+    local stack = type(UIManager) == "table" and UIManager._window_stack
+    if type(stack) ~= "table" then return false end
+    local inst = ThemeSuite.instance
+    local dialog = inst and inst.ui and inst.ui.view and inst.ui.view.dialog
+    for _i, entry in ipairs(stack) do
+        local w = entry and entry.widget
+        if w and w ~= dialog then return false end
+    end
+    return true
+end
+
+local function fixedBgTextRegion()
+    local inst = ThemeSuite.instance
+    local view = inst and inst.ui and inst.ui.view
+    if type(view) ~= "table" or type(view.visible_area) ~= "table" then return nil end
+    local va = view.visible_area
+    local w, h = va.w, va.h
+    if not w or not h or w <= 0 or h <= 0 then return nil end
+    local dimen = view.dimen
+    local off = view.state and view.state.offset
+    local x = (dimen and dimen.x or 0) + (off and off.x or 0)
+    local y = (dimen and dimen.y or 0) + (off and off.y or 0)
+    -- visible_area is the FULL engine viewport, not the text block: inset by
+    -- the page margins (scaled) so the wallpaper bands stay outside.
+    local um = inst and inst.ui and inst.ui.typeset and inst.ui.typeset.unscaled_margins
+    local mh = (type(um) == "table" and um[1]) or margin_h or 0
+    local mt = (type(um) == "table" and um[2]) or margin_t or 0
+    local mr = (type(um) == "table" and um[3]) or mh
+    local mb = (type(um) == "table" and um[4]) or margin_b or 0
+    local function px(v)
+        if type(Screen) == "table" and type(Screen.scaleBySize) == "function" then
+            return Screen:scaleBySize(v)
+        end
+        return v
+    end
+    local pad = 4
+    local left, top, right, bottom = px(mh), px(mt), px(mr), px(mb)
+    x, y = x + left - pad, y + top - pad
+    w, h = w - left - right + 2 * pad, h - top - bottom + 2 * pad
+    if x < 0 or y < 0 then
+        w = w + math.min(x, 0)
+        h = h + math.min(y, 0)
+        x = math.max(x, 0)
+        y = math.max(y, 0)
+    end
+    local sw, sh = Screen:getWidth(), Screen:getHeight()
+    if x + w > sw then w = sw - x end
+    if y + h > sh then h = sh - y end
+    if w <= 0 or h <= 0 then return nil end
+    local ok, Geom = pcall(require, "ui/geometry")
+    if not ok or type(Geom) ~= "table" then return nil end
+    return Geom:new{ x = x, y = y, w = w, h = h }
+end
+
+-- Every refresh funnels through UIManager._refresh (setDirty, the deferred
+-- _refresh_func_stack, the "nothing enqueued" fallback and the stack merge),
+-- so clipping there catches all page-turn requests in one place.
+local stock_refresh_ui_imp = type(Screen) == "table" and Screen.refreshUIImp
+
+local function installFixedBgRefreshHook()
+    if fixed_bg_hooks_installed then return true end
+    if type(UIManager) ~= "table" or type(UIManager._refresh) ~= "function" then
+        return false
+    end
+    local stock_refresh = UIManager._refresh
+    UIManager._refresh = function(self, mode, region, dither)
+        if not fixedBgActive() or not fixedBgReaderOnly() then
+            return stock_refresh(self, mode, region, dither)
+        end
+        local sw, sh = Screen:getWidth(), Screen:getHeight()
+        local fullscreen = not region
+            or (region.w and region.h and region.w >= sw and region.h >= sh)
+        if fullscreen
+            and (mode == "partial" or mode == "ui"
+                or mode == "flashui" or mode == "flashpartial") then
+            local text_region = fixedBgTextRegion()
+            if text_region then
+                region, mode = text_region, "ui"
+                fixed_bg_clipped_count = fixed_bg_clipped_count + 1
+            end
+        end
+        if mode == "partial" then
+            -- Keep every Nth partial from escalating into a flashing full
+            -- refresh: that promotion is what made the frame flicker. The
+            -- rate is restored even if the stock call errors out.
+            local rate = self.FULL_REFRESH_COUNT
+            self.FULL_REFRESH_COUNT = 0
+            local ok, result = pcall(stock_refresh, self, mode, region, dither)
+            self.FULL_REFRESH_COUNT = rate
+            if not ok then error(result) end
+            return result
+        end
+        return stock_refresh(self, mode, region, dither)
+    end
+    -- Kaleido (colour) panels: _repaint re-inherits dither from dialog.dithered,
+    -- and a dithered "ui" refresh drives the colour CFA, which repaints the
+    -- whole panel and cancels the clip. Clamp dither at the last entry point;
+    -- explicit full refreshes bypass it and stay colourful.
+    local ui_imp = stock_refresh_ui_imp
+    if type(ui_imp) ~= "function" and type(Screen) == "table" then
+        ui_imp = Screen.refreshUIImp
+    end
+    if type(ui_imp) == "function" then
+        Screen.refreshUIImp = function(self, x, y, w, h, dither)
+            if dither and color_eink_enabled and fixedBgActive()
+                and fixedBgReaderOnly() then
+                dither = false
+                fixed_bg_dither_suppress_count = fixed_bg_dither_suppress_count + 1
+            end
+            return ui_imp(self, x, y, w, h, dither)
+        end
+    end
+    fixed_bg_hooks_installed = true
+    return true
+end
+
+function ThemeSuite:setFixedBg(value)
+    value = value == true
+    if value == fixed_bg_enabled then return end
+    fixed_bg_enabled = value
+    suite_settings:saveSetting(FIXED_BG_KEY, value)
+    safeFlush(suite_settings, "fixed bg")
+    installFixedBgRefreshHook()
+    defer(function()
+        -- One explicit full refresh pins the wallpaper and zeroes
+        -- UIManager.refresh_count; the next page turns stay static.
+        UIManager:setDirty("all", "full")
+        if not value then
+            notify(_("已关闭固定背景图：恢复整屏刷新。"), 4)
+        elseif not fixedBgActive() then
+            notify(_("固定背景图已勾选：仅在「文字书模式」下生效。"), 5)
+        elseif color_eink_enabled then
+            notify(_("固定背景图已开启（彩墨屏 · Kindle专用）：框外彩色背景保持静止，文字区按灰阶局部刷新；状态栏/页眉页脚不会随翻页刷新，请按需使用；积残影时手动全刷一次。"), 6)
+        else
+            notify(_("固定背景图已开启（Kindle专用）：翻页只刷新文字区，文字框外背景图保持静止；状态栏/页眉页脚不会随翻页刷新，请按需使用；积残影时手动全刷一次。"), 6)
+        end
+    end, "apply fixed bg switch")
+end
+
+-- Troubleshooting hook only (no menu entry).
+_G.ThemeSuiteFixedBgStatus = function()
+    return fixed_bg_enabled, fixed_bg_hooks_installed,
+        fixed_bg_clipped_count, fixed_bg_dither_suppress_count
 end
 
 -- Exposed for the runtime stub test.
@@ -2057,6 +2252,7 @@ function ThemeSuite:init()
     self.ui.menu:registerToMainMenu(self)
     installUnderlinePatch()
     installUiLayerHooks()
+    installFixedBgRefreshHook()
     -- Apply the saved background once the reader is ready.
     self:onReaderReady()
 end
@@ -2069,6 +2265,7 @@ function ThemeSuite:onReaderReady()
     defer(function()
         if not self.ui or not self.ui.document then return end
         installUiLayerHooks(self.ui.document)
+        installFixedBgRefreshHook()
         self:refreshEffectiveMode()
         self:applyPageMode()
         self:applyBackgroundImage()
@@ -2243,7 +2440,7 @@ function ThemeSuite:addToMainMenu(menu_items)
             {
                 -- The everyday action, still one tap away. The version sits in
                 -- the label so a bug report can say which build is installed.
-                text = _("预设主题 v1.5.3"),
+                text = _("预设主题 v1.5.4-bg"),
                 sub_item_table_func = function()
                     return safeThemeMenu(self.buildThemeMenu, self, presets, false)
                 end,
@@ -2384,6 +2581,21 @@ function ThemeSuite:addToMainMenu(menu_items)
                 check_callback_updates_menu = true,
                 callback = function(touchmenu_instance)
                     self:setPageMode(page_mode == "text" and "comic" or "text")
+                    refreshMenuItem(touchmenu_instance)
+                end,
+            },
+            {
+                -- Branch-only, Kindle test build. Works on B&W and on 彩墨屏
+                -- alike; on colour the text block is refreshed in grey only.
+                text = _("固定背景图（仅文字区刷新 · Kindle专用）"),
+                checked_func = function() return fixed_bg_enabled end,
+                check_callback_updates_menu = true,
+                help_text = _("⚠️ 测试版 · Kindle 专用：锁住文字框外边框后，状态栏、页眉页脚、时间、页数、进度条等都不会随翻页刷新，请按需勾选使用。"
+                    .. "黑白屏：翻页只重画文字区，框外背景静止、不闪。"
+                    .. "彩墨屏：框外彩色静止 · 文字区灰阶局部刷新，插画与高亮要等整屏全刷才恢复彩色。"
+                    .. "文字区残影变重时手动全刷一次。"),
+                callback = function(touchmenu_instance)
+                    self:setFixedBg(not fixed_bg_enabled)
                     refreshMenuItem(touchmenu_instance)
                 end,
             },
