@@ -1,5 +1,5 @@
 --[[
-Theme Suite (阅读背景)  v1.5.4-bg — self-contained (Kindle 测试版)
+Theme Suite (阅读背景)  v1.5.7-bg — self-contained (Kindle 测试版)
 ===============================================
 One tap applies a coordinated theme: book text colour + page background
 colour + a single user-chosen background image + underline colour + page
@@ -89,6 +89,7 @@ local presets = BUILTIN_PRESETS
 
 -- Guard the plugin-local module against name collisions.
 local ok_marginblocks, MarginBlocksWidget = pcall(require, "themesuite_marginblocks")
+local ok_alphablocks, AlphaBlocksWidget = pcall(require, "themesuite_alphablocks")
 
 local ThemeSuite = WidgetContainer:extend{
     name = "theme_suite",
@@ -102,6 +103,16 @@ local SAVED_THEMES_KEY = "themes"
 local CURRENT_THEME_KEY = "current_theme"
 local BG_IMAGE_KEY = "bg_image"          -- single chosen background image path
 local BG_IMAGE_NIGHT_KEY = "bg_image_night"  -- optional separate night image
+-- Wallpaper transparency, 0..100 in steps of 5 (0 = image as is, 100 = image
+-- invisible). Device-level like the fixed-background switch: it is NOT part of
+-- a theme snapshot, so applying a theme never changes it.
+local BG_IMAGE_TRANSPARENCY_KEY = "bg_image_transparency"
+-- How the wallpaper is placed on the screen (UI-layer painting only):
+--   bg_fit   = "crop" (裁剪铺满，默认) | "fit" (整张可见) | "stretch" (拉伸铺满)
+--   bg_align = "center" (默认) | "left" | "right" | "top" | "bottom"
+-- Both are device-level as well: never saved inside a theme snapshot.
+local BG_FIT_KEY = "bg_fit"
+local BG_ALIGN_KEY = "bg_align"
 
 local UI_BG_KEY = "ui_bg_enabled"
 
@@ -152,6 +163,7 @@ local COMIC_SCOPE_KEY = "comic_scope"
 -- NOT here: "重置为默认设置" must never delete themes the user saved.
 local RESETTABLE_KEYS = {
     CURRENT_THEME_KEY, BG_IMAGE_KEY, BG_IMAGE_NIGHT_KEY, UI_BG_KEY,
+    BG_IMAGE_TRANSPARENCY_KEY, BG_FIT_KEY, BG_ALIGN_KEY,
     COLOR_EINK_KEY, FIXED_BG_KEY, FIXED_BG_LEGACY_KEY,
     UNDERLINE_MODE_KEY, UNDERLINE_HEX_KEY,
     TEXT_COLOR_MODE_KEY, TEXT_COLOR_HEX_KEY,
@@ -404,6 +416,9 @@ end
 local current = { day = {}, night = {} }
 local bg_image = nil
 local bg_image_night = nil
+local bg_image_transparency = 0   -- 0..100, steps of 5; see BG_IMAGE_TRANSPARENCY_KEY
+local bg_fit = "crop"            -- "crop" (默认) | "fit" | "stretch"
+local bg_align = "center"         -- "center" | "left" | "right" | "top" | "bottom"
 local ui_bg_enabled = true
 local color_eink_enabled = false
 local fixed_bg_enabled = false
@@ -429,6 +444,17 @@ local function normalizeMargin(value)
     n = math.floor(n)
     if n < MARGIN_MIN then return MARGIN_MIN end
     if n > MARGIN_MAX then return MARGIN_MAX end
+    return n
+end
+
+-- 背景图透明度：0 = 图原样，100 = 图完全看不见。一律落到 5 的整数倍，
+-- 这样方块条、标题数字和 −/＋ 永远说的是同一个值。
+local function normalizeTransparency(value)
+    local n = tonumber(value)
+    if not n then return nil end
+    n = math.floor(n / 5 + 0.5) * 5
+    if n < 0 then return 0 end
+    if n > 100 then return 100 end
     return n
 end
 
@@ -461,6 +487,13 @@ local function loadState()
     bg_image = suite_settings:readSetting(BG_IMAGE_KEY)
     bg_image_night = nil
     suite_settings:saveSetting(BG_IMAGE_NIGHT_KEY, nil)
+    bg_image_transparency = normalizeTransparency(
+        suite_settings:readSetting(BG_IMAGE_TRANSPARENCY_KEY)) or 0
+    local fit_saved = suite_settings:readSetting(BG_FIT_KEY)
+    bg_fit = (fit_saved == "fit" or fit_saved == "stretch") and fit_saved or "crop"
+    local align_saved = suite_settings:readSetting(BG_ALIGN_KEY)
+    bg_align = (align_saved == "left" or align_saved == "right"
+        or align_saved == "top" or align_saved == "bottom") and align_saved or "center"
     local mode = suite_settings:readSetting(UNDERLINE_MODE_KEY)
     underline_mode = (mode == "follow_font" or mode == "theme"
         or mode == "custom" or mode == "off") and mode or "follow_font"
@@ -687,44 +720,242 @@ local function getCacheDir()
     return dir
 end
 
+-- 1.5.7-bg 崩溃检修：缓存 PNG 一律「写临时文件 → 校验 → 原子改名」。
+-- 原因：writeToFile 是同步写，但写到一半被强杀/断电/内存不足时会在 cache/
+-- 里留下半截 PNG。下次启动只按「文件存在」判定缓存有效，就把这张坏图交给
+-- crengine 当整页背景图；引擎解码失败得到 0×0 位图，铺图时内部除零直接
+-- SIGFPE（日志里那句 Floating point exception / core dumped，没有任何 Lua
+-- traceback，正是原生层炸掉的样子）。校验不过就删掉、回退原图，绝不把坏
+-- 图交出去。
+local CACHE_MIN_BYTES = 4096
+
+-- 缓存代次：旧版本是「直接写目标文件」，崩在半路/断电都会留下半截图。
+-- 换代次时把 cache/ 里的 png 全删一遍，保证升级后不会读到旧坏图。
+local CACHE_EPOCH = "2"
+
+local function sweepCacheDir()
+    local dir = getCacheDir()
+    local marker = dir .. ".epoch"
+    local stamp
+    local probe = io.open(marker, "r")
+    if probe then
+        stamp = probe:read("*l")
+        probe:close()
+    end
+    if stamp == CACHE_EPOCH then return end
+    local ok, iter, dir_obj = pcall(lfs.dir, dir)
+    if ok and iter and dir_obj then
+        local removed = 0
+        for name in iter, dir_obj do
+            if name ~= "." and name ~= ".."
+                and (name:match("%.png$") or name:match("%.png%.tmp$")) then
+                if pcall(os.remove, dir .. name) then removed = removed + 1 end
+            end
+        end
+        logger.info("theme-suite: cleared", removed, "stale wallpaper cache file(s)")
+    elseif not ok then
+        return   -- 拿不到目录就不要写标记，下次启动再试
+    end
+    local out = io.open(marker, "w")
+    if out then
+        out:write(CACHE_EPOCH)
+        out:close()
+    end
+end
+
+local function cacheFileUsable(path)
+    if not path then return false end
+    local size = lfs.attributes(path, "size")
+    return type(size) == "number" and size >= CACHE_MIN_BYTES
+end
+
+local function writeCachePng(bb, cache)
+    local tmp = cache .. ".tmp"
+    if lfs.attributes(tmp, "mode") == "file" then pcall(os.remove, tmp) end
+    bb:writeToFile(tmp, "png")
+    if not cacheFileUsable(tmp) then
+        pcall(os.remove, tmp)
+        error("cache png write failed: " .. tostring(cache))
+    end
+    -- 再解一次确认尺寸对得上：坏图/半截图在这里就被拦下，不会流到引擎。
+    local RenderImage = require("ui/renderimage")
+    local probe = RenderImage:renderImageFile(tmp, false, nil, nil)
+    if not probe then
+        pcall(os.remove, tmp)
+        error("cache png unreadable: " .. tostring(cache))
+    end
+    local pw, ph = probe:getWidth(), probe:getHeight()
+    probe:free()
+    if pw ~= bb:getWidth() or ph ~= bb:getHeight() then
+        pcall(os.remove, tmp)
+        error(string.format("cache png size mismatch %sx%s", tostring(pw), tostring(ph)))
+    end
+    pcall(os.remove, cache)
+    if not os.rename(tmp, cache) then
+        pcall(os.remove, tmp)
+        error("cache png rename failed: " .. tostring(cache))
+    end
+    return cache
+end
+
+-- ---------------------------------------------- wallpaper fit / position --
+-- 铺满方式（bg_fit）：
+--   "fit"     — 适应：等比缩到整张都能看见，空出来的地方就是页底色；
+--   "stretch" — 拉伸铺满：强行拉成整屏，比例会变（1.5.5-bg 及以前的行为）；
+--   "crop"    — 裁剪铺满：等比放大到填满屏幕，多出来的部分按位置裁掉。
+-- 位置（bg_align）：center / left / right 管横向，top / bottom 管纵向；
+-- 适应时决定留白在哪边，裁剪时决定从哪边裁。
+-- 留白一律不填颜色：画布先铺白，随后由主题底色叠加（和原来的合成顺序一致），
+-- 所以白底主题下就是纯白，纸色主题下就是那张纸。
+local function fitCanvasSize(iw, ih, w, h, fit)
+    if not iw or not ih or iw <= 0 or ih <= 0 then return w, h end
+    if fit == "fit" then
+        local s = math.min(w / iw, h / ih)
+        return math.max(1, math.floor(iw * s + 0.5)), math.max(1, math.floor(ih * s + 0.5))
+    elseif fit == "crop" then
+        local s = math.max(w / iw, h / ih)
+        return math.max(1, math.floor(iw * s + 0.5)), math.max(1, math.floor(ih * s + 0.5))
+    end
+    return w, h
+end
+
+-- 多出来的空间（spare）放在哪边：first / second 是这一轴两端的对齐名。
+local function alignOffset(spare, align, first, second)
+    if not spare or spare <= 0 then return 0 end
+    if align == first then return 0 end
+    if align == second then return spare end
+    return math.floor(spare / 2)
+end
+
+-- 把 src 摆到 w×h 的画布上。返回的画布由调用方 free；src 始终只读。
+local function buildWallpaperCanvas(src, w, h, fit, align)
+    local iw, ih = src:getWidth(), src:getHeight()
+    if not iw or not ih or iw <= 0 or ih <= 0 then return nil end
+    if not w or not h or w <= 0 or h <= 0 then return nil end
+    local RenderImage = require("ui/renderimage")
+
+    if fit == "crop" then
+        -- 裁剪铺满：先在原图上裁出屏幕上真正会露出来的那一块，再把它缩到整屏。
+        -- 旧写法是先把整张图等比放大到「刚好盖住屏幕」，遇到极端长宽比（全景
+        -- 图、长截图）会放大成几千万像素 —— MuPDF 做这种缩放要整块分配内存，
+        -- Kindle 上直接爆掉，缓存也就写不完整。先裁后缩，中间最多是原图 + 一屏。
+        local s = math.max(w / iw, h / ih)
+        local cw = math.min(iw, math.max(1, math.ceil(w / s) + 1))
+        local ch = math.min(ih, math.max(1, math.ceil(h / s) + 1))
+        local win, owns_win = src, false
+        if cw < iw or ch < ih then
+            local x0 = alignOffset(iw - cw, align, "left", "right")
+            local y0 = alignOffset(ih - ch, align, "top", "bottom")
+            local wbb = Blitbuffer.new(cw, ch, src:getType())
+            if not wbb then return nil end
+            local okwin = pcall(function() wbb:blitFrom(src, 0, 0, x0, y0, cw, ch) end)
+            if not okwin then
+                pcall(function() wbb:free() end)
+                return nil
+            end
+            win, owns_win = wbb, true
+        end
+        local tw = math.max(w, math.ceil(cw * s))
+        local th = math.max(h, math.ceil(ch * s))
+        local scaled, owns_scaled = win, false
+        if tw ~= cw or th ~= ch then
+            -- free_orig_bb = false: `win` 可能是调用方的 src。
+            scaled = RenderImage:scaleBlitBuffer(win, tw, th, false)
+            owns_scaled = true
+        end
+        if not scaled then
+            if owns_win then pcall(function() win:free() end) end
+            return nil
+        end
+        local out = Blitbuffer.new(w, h, scaled:getType())
+        local built = false
+        if out then
+            built = pcall(function()
+                out:paintRect(0, 0, w, h, Blitbuffer.COLOR_WHITE)
+                local sx = alignOffset(tw - w, align, "left", "right")
+                local sy = alignOffset(th - h, align, "top", "bottom")
+                out:blitFrom(scaled, 0, 0, sx, sy, w, h)
+            end)
+        end
+        if owns_scaled and scaled ~= win then pcall(function() scaled:free() end) end
+        if owns_win then pcall(function() win:free() end) end
+        if not built then
+            if out then pcall(function() out:free() end) end
+            return nil
+        end
+        return out
+    end
+
+    local tw, th = fitCanvasSize(iw, ih, w, h, fit)
+    if tw > w then tw = w end
+    if th > h then th = h end
+    local scaled, owns_scaled = src, false
+    if tw ~= iw or th ~= ih then
+        -- free_orig_bb = false: `src` belongs to the caller.
+        scaled = RenderImage:scaleBlitBuffer(src, tw, th, false)
+        owns_scaled = true
+    end
+    if not scaled then return nil end
+    local out = Blitbuffer.new(w, h, scaled:getType())
+    local built = false
+    if out then
+        built = pcall(function()
+            out:paintRect(0, 0, w, h, Blitbuffer.COLOR_WHITE)
+            local dx = alignOffset(w - tw, align, "left", "right")
+            local dy = alignOffset(h - th, align, "top", "bottom")
+            out:blitFrom(scaled, dx, dy, 0, 0, tw, th)
+        end)
+    end
+    if owns_scaled and scaled ~= src then scaled:free() end
+    if not built then
+        if out then pcall(function() out:free() end) end
+        return nil
+    end
+    return out
+end
+
 local function scaledBackgroundPath(source_path, force)
     if not source_path or source_path == "" then return nil end
     if lfs.attributes(source_path, "mode") ~= "file" then return nil end
     local w, h = Screen:getWidth(), Screen:getHeight()
-    local cache = getCacheDir() .. string.format("%dx%d_%s_dither.png", w, h,
-        hashString(source_path))
-    if not force and lfs.attributes(cache, "mode") == "file" then return cache end
+    local fit = bg_fit or "crop"
+    local align = bg_align or "center"
+    -- Orientation is part of the name: a rotation gets its own cache file and
+    -- is re-fitted to the new screen instead of stretching the old render.
+    local cache = getCacheDir() .. string.format("%dx%d_%s_%s_%s_dither.png", w, h,
+        hashString(source_path), fit, align)
+    if not force and cacheFileUsable(cache) then return cache end
     local ok, result = pcall(function()
         local RenderImage = require("ui/renderimage")
         local src = RenderImage:renderImageFile(source_path, false, nil, nil)
         if not src then return nil end
-        local final
-        if src:getWidth() == w and src:getHeight() == h then
-            final = src:copy()
-        else
-            final = RenderImage:scaleBlitBuffer(src, w, h, true)
-        end
+        local canvas = buildWallpaperCanvas(src, w, h, fit, align)
         src:free()
-        if not final then return nil end
+        if not canvas then return nil end
         -- BBRGB32 -> BB8 via the native ordered-dither path.
         local gray = Blitbuffer.new(w, h, Blitbuffer.TYPE_BB8)
-        gray:ditherblitFrom(final, 0, 0, 0, 0, w, h)
-        final:free()
-        gray:writeToFile(cache, "png")
+        gray:ditherblitFrom(canvas, 0, 0, 0, 0, w, h)
+        canvas:free()
+        local written = writeCachePng(gray, cache)
         gray:free()
-        return cache
+        return written
     end)
     if ok and result then return result end
+    logger.warn("theme-suite: b&w wallpaper cache failed:", tostring(result))
     return source_path
 end
 
+-- 彩墨屏走引擎原生铺图（crengine 自己画，不受 UI 层影响），所以透明度只能
+-- 烘进彩色缓存里：等比缩放到整屏后朝白底淡出，再写成 PNG 交给引擎。
+-- 缓存名带透明度，改了值就是另一个文件，不会读到旧的。
 local function scaledColorBackgroundPath(source_path, force)
     if not source_path or source_path == "" then return nil end
     if lfs.attributes(source_path, "mode") ~= "file" then return nil end
     local w, h = Screen:getWidth(), Screen:getHeight()
-    local cache = getCacheDir() .. string.format("%dx%d_%s_color.png", w, h,
-        hashString(source_path))
-    if not force and lfs.attributes(cache, "mode") == "file" then return cache end
+    local trans = bg_image_transparency or 0
+    local cache = getCacheDir() .. string.format("%dx%d_%s_color_%d.png", w, h,
+        hashString(source_path), trans)
+    if not force and cacheFileUsable(cache) then return cache end
     local ok, result = pcall(function()
         local RenderImage = require("ui/renderimage")
         local src = RenderImage:renderImageFile(source_path, false, nil, nil)
@@ -737,20 +968,57 @@ local function scaledColorBackgroundPath(source_path, force)
         end
         src:free()
         if not final then return nil end
-        final:writeToFile(cache, "png")   -- BBRGB32 -> colour PNG, no dithering
+        -- Same uniform-alpha trick as fadeUiBg(): blend the whole frame toward
+        -- white, one C call, no per-pixel Lua loop.
+        local alpha = math.floor(255 * (tonumber(trans) or 0) / 100 + 0.5)
+        if alpha > 0 then
+            local pcall_ok = pcall(function()
+                if alpha >= 255 then
+                    final:paintRect(0, 0, w, h, Blitbuffer.COLOR_WHITE)
+                else
+                    local m = Blitbuffer.new(w, h, Blitbuffer.TYPE_BB8)
+                    m:paintRect(0, 0, w, h, Blitbuffer.Color8(alpha))
+                    final:colorblitFrom(m, 0, 0, 0, 0, w, h, Blitbuffer.COLOR_WHITE)
+                    m:free()
+                end
+            end)
+            if not pcall_ok then
+                logger.warn("theme-suite: colour wallpaper fade failed")
+            end
+        end
+        local written = writeCachePng(final, cache)  -- BBRGB32 -> colour PNG, no dithering
         final:free()
-        return cache
+        -- 透明度过一格就换一个缓存名，旧档没有复用价值：留着只占卡。顺手清掉
+        -- 同一张图、同一方向下的其它透明度缓存。
+        pcall(function()
+            local dir = getCacheDir()
+            local base = cache:match("[^/]+$")
+            local prefix = string.format("%dx%d_%s_color_", w, h, hashString(source_path))
+            local iter, dir_obj = lfs.dir(dir)
+            for name in iter, dir_obj do
+                if name ~= base and name:sub(1, #prefix) == prefix
+                    and name:match("%.png$") then
+                    os.remove(dir .. name)
+                end
+            end
+        end)
+        return written
     end)
     if ok and result then return result end
+    logger.warn("theme-suite: colour wallpaper cache failed:", tostring(result))
     return source_path
 end
 
 local ui_bg_bb = nil
 local ui_bg_src_path, ui_bg_src_gray, ui_bg_src_alpha, ui_bg_src_night
-local ui_bg_src_w, ui_bg_src_h
+local ui_bg_src_w, ui_bg_src_h, ui_bg_src_trans
+-- Wallpaper before fade/tint; see ensureUiBgBase().
+local ui_bg_base_bb = nil
+local ui_bg_base_path, ui_bg_base_w, ui_bg_base_h
 local mask_bb = nil
 local mask_w, mask_h = 0, 0
 local ui_hooks_installed = false
+local bg_trans_preview_timer = nil
 
 -- "#RRGGBBAA" -> gray, alpha (0..255), using KOReader's own RGB->gray weights.
 local function cssColorParts(hex)
@@ -777,7 +1045,36 @@ local function invalidateUiBg()
     if ui_bg_bb then pcall(function() ui_bg_bb:free() end) end
     ui_bg_bb = nil
     ui_bg_src_path, ui_bg_src_gray, ui_bg_src_alpha, ui_bg_src_night = nil, nil, nil, nil
-    ui_bg_src_w, ui_bg_src_h = nil, nil
+    ui_bg_src_w, ui_bg_src_h, ui_bg_src_trans = nil, nil, nil
+end
+
+local function invalidateUiBgBase()
+    if ui_bg_base_bb then pcall(function() ui_bg_base_bb:free() end) end
+    ui_bg_base_bb = nil
+    ui_bg_base_path, ui_bg_base_w, ui_bg_base_h = nil, nil, nil
+    invalidateUiBg()
+end
+
+-- One scratch BB8 reused by every uniform-alpha blend. Allocating a full-screen
+-- buffer per slider tick is what made dragging feel sticky; refilling an
+-- existing one is a single ffi.fill.
+local scratch_mask_bb, scratch_mask_w, scratch_mask_h, scratch_mask_alpha
+
+local function getScratchMask(w, h, alpha)
+    if not scratch_mask_bb or scratch_mask_w ~= w or scratch_mask_h ~= h then
+        if scratch_mask_bb then pcall(function() scratch_mask_bb:free() end) end
+        scratch_mask_bb = Blitbuffer.new(w, h, Blitbuffer.TYPE_BB8)
+        if not scratch_mask_bb then
+            scratch_mask_w, scratch_mask_h, scratch_mask_alpha = nil, nil, nil
+            return nil
+        end
+        scratch_mask_w, scratch_mask_h, scratch_mask_alpha = w, h, nil
+    end
+    if scratch_mask_alpha ~= alpha then
+        scratch_mask_bb:paintRect(0, 0, w, h, Blitbuffer.Color8(alpha))
+        scratch_mask_alpha = alpha
+    end
+    return scratch_mask_bb
 end
 
 -- Layer the theme background colour ONCE over the wallpaper, via a uniform
@@ -789,13 +1086,85 @@ local function tintUiBg(bb, gray, alpha)
         bb:paintRect(0, 0, w, h, Blitbuffer.Color8(gray))
         return
     end
+    local m = getScratchMask(w, h, alpha)
+    if not m then return end
     local ok = pcall(function()
-        local m = Blitbuffer.new(w, h, Blitbuffer.TYPE_BB8)
-        m:paintRect(0, 0, w, h, Blitbuffer.Color8(alpha))
         bb:colorblitFrom(m, 0, 0, 0, 0, w, h, Blitbuffer.Color8(gray))
-        m:free()
     end)
     if not ok then logger.warn("theme-suite: background tint failed") end
+end
+
+-- 背景图透明度：把整张图朝白底方向淡出，用的就是上面同一条均匀 alpha
+-- 蒙版路径（colorblitFrom，纯 C，不逐像素），所以 100 级也只是一次蒙版合成。
+-- 顺序上它排在主题底色叠加之前：先让图变淡、再压主题底色，和用户直觉一致。
+local function fadeUiBg(bb, transparency)
+    local t = tonumber(transparency)
+    if not t or t <= 0 then return end
+    local alpha = math.floor(255 * t / 100 + 0.5)
+    if alpha <= 0 then return end
+    tintUiBg(bb, 255, alpha)
+end
+
+-- The dithered wallpaper WITHOUT fade and WITHOUT the theme tint. Fade and tint
+-- both change far more often than the image does (every slider tick vs. once per
+-- book/theme), so caching this lets a tick cost one memcpy + one mask blend
+-- instead of decoding and dithering a full-screen PNG again.
+local function ensureUiBgBase(path, w, h)
+    if ui_bg_base_bb and ui_bg_base_path == path
+            and ui_bg_base_w == w and ui_bg_base_h == h then
+        return ui_bg_base_bb
+    end
+    invalidateUiBgBase()
+    local scaled = nil
+    if path and path ~= "" then
+        local ok_attr, mode = pcall(lfs.attributes, path, "mode")
+        if ok_attr and mode == "file" then scaled = scaledBackgroundPath(path) end
+    end
+    local ok, base = pcall(function()
+        local out = Blitbuffer.new(w, h, Blitbuffer.TYPE_BB8)
+        if not out then return nil end
+        -- A fresh BB8 is zero-filled (black); the reading surface must start
+        -- white when neither wallpaper nor theme background colour is set.
+        out:paintRect(0, 0, w, h, Blitbuffer.Color8(255))
+        if scaled then
+            local RenderImage = require("ui/renderimage")
+            local src = RenderImage:renderImageFile(scaled, false, nil, nil)
+            if src and src:getWidth() == w and src:getHeight() == h then
+                out:ditherblitFrom(src, 0, 0, 0, 0, w, h)
+            elseif src then
+                -- 尺寸对不上就是不完整的缓存：ditherblitFrom 会按 w×h 从
+                -- 源图读越界，这里直接丢掉重出一张，绝不带病铺图。
+                logger.warn("theme-suite: wallpaper cache size mismatch, rebuilding:",
+                    scaled, src:getWidth(), src:getHeight(), w, h)
+                src:free()
+                src = nil
+                pcall(os.remove, scaled)
+                local fresh = scaledBackgroundPath(path, true)
+                if fresh and fresh ~= scaled then
+                    src = RenderImage:renderImageFile(fresh, false, nil, nil)
+                end
+                if src and src:getWidth() == w and src:getHeight() == h then
+                    out:ditherblitFrom(src, 0, 0, 0, 0, w, h)
+                elseif src then
+                    src:free()
+                    src = nil
+                end
+            else
+                logger.warn("theme-suite: cached wallpaper could not be decoded:", scaled)
+                pcall(os.remove, scaled)
+            end
+            if src then pcall(function() src:free() end) end
+        end
+        return out
+    end)
+    if not ok or not base then
+        logger.warn("theme-suite: UI wallpaper base build failed:", tostring(base))
+        return nil
+    end
+    logger.info("theme-suite: wallpaper base rebuilt %dx%d image=%s", w, h, tostring(scaled))
+    ui_bg_base_bb = base
+    ui_bg_base_path, ui_bg_base_w, ui_bg_base_h = path, w, h
+    return base
 end
 
 local function ensureUiBg()
@@ -805,30 +1174,17 @@ local function ensureUiBg()
     local night = Screen.night_mode and true or false
     if ui_bg_bb and ui_bg_src_path == path and ui_bg_src_w == w
             and ui_bg_src_h == h and ui_bg_src_gray == gray
-            and ui_bg_src_alpha == alpha and ui_bg_src_night == night then
+            and ui_bg_src_alpha == alpha and ui_bg_src_night == night
+            and ui_bg_src_trans == bg_image_transparency then
         return ui_bg_bb
     end
-    local scaled = nil
-    if path and path ~= "" then
-        local ok_attr, mode = pcall(lfs.attributes, path, "mode")
-        if ok_attr and mode == "file" then scaled = scaledBackgroundPath(path) end
-    end
-    invalidateUiBg()
+    local base = ensureUiBgBase(path, w, h)
+    if not base then return nil end
     local ok, bb = pcall(function()
         local out = Blitbuffer.new(w, h, Blitbuffer.TYPE_BB8)
-        -- A fresh BB8 is zero-filled (black); the reading surface must start
-        -- white when neither wallpaper nor theme background colour is set.
-        out:paintRect(0, 0, w, h, Blitbuffer.Color8(255))
-        if scaled then
-            local RenderImage = require("ui/renderimage")
-            local src = RenderImage:renderImageFile(scaled, false, nil, nil)
-            if src then
-                out:ditherblitFrom(src, 0, 0, 0, 0, w, h)
-                src:free()
-            else
-                logger.warn("theme-suite: cached wallpaper could not be decoded:", scaled)
-            end
-        end
+        if not out then return nil end
+        out:blitFrom(base, 0, 0, 0, 0, w, h)
+        fadeUiBg(out, bg_image_transparency)
         tintUiBg(out, gray, alpha)
         return out
     end)
@@ -836,9 +1192,11 @@ local function ensureUiBg()
         logger.warn("theme-suite: UI wallpaper build failed:", tostring(bb))
         return nil
     end
+    if ui_bg_bb then pcall(function() ui_bg_bb:free() end) end
     ui_bg_bb = bb
     ui_bg_src_path, ui_bg_src_w, ui_bg_src_h = path, w, h
     ui_bg_src_gray, ui_bg_src_alpha, ui_bg_src_night = gray, alpha, night
+    ui_bg_src_trans = bg_image_transparency
     return bb
 end
 
@@ -1210,7 +1568,10 @@ function ThemeSuite:applyBackgroundImage()
         if type(doc.setBackgroundColor) == "function" then
             pcall(doc.setBackgroundColor, doc, 0xFFFFFF)
         end
-        ensureUiBg()
+        -- 只作废缓存，不在开书这条路径上同步解码+抖动一整屏：开书时 crengine
+        -- 正在解析排版，这时候再抢一块整屏内存最容易出问题。真正的重建放到
+        -- 第一次绘制的 paint 里做一次。
+        invalidateUiBg()
         return
     end
 
@@ -1246,7 +1607,24 @@ function ThemeSuite:applyBackgroundImage()
     else
         scaled = scaledBackgroundPath(path) or path
     end
-    doc:setBackgroundImage(scaled)
+    if not scaled or lfs.attributes(scaled, "mode") ~= "file" then
+        clear("bg image cache handoff failed")
+        return
+    end
+    -- 交给引擎前再核对一遍：大小可疑的图宁可不铺，也不要让 crengine 拿一张
+    -- 解不开的位图去铺满整页（那是原生层除零崩溃的源头）。
+    if scaled ~= path and not cacheFileUsable(scaled) then
+        pcall(os.remove, scaled)
+        scaled = path
+    end
+    logger.info("theme-suite: apply background image %s (color=%s trans=%s)",
+        tostring(scaled), tostring(color_eink_enabled), tostring(bg_image_transparency))
+    local ok_apply, err_apply = pcall(doc.setBackgroundImage, doc, scaled)
+    if not ok_apply then
+        logger.warn("theme-suite: setBackgroundImage failed:", tostring(err_apply))
+        clear("setBackgroundImage failed")
+        return
+    end
     nativeBgSetting(scaled)
 end
 
@@ -1602,7 +1980,8 @@ function ThemeSuite:applyTheme(theme, quiet)
     suite_settings:saveSetting(CURRENT_THEME_KEY, current)
 
     if theme.snapshot == 1 then
-        text_color_mode = theme.text_color_mode == "custom" and "custom" or "theme"        text_color_hex = normalizeCssHex(theme.text_color_hex)
+        text_color_mode = theme.text_color_mode == "custom" and "custom" or "theme"
+        text_color_hex = normalizeCssHex(theme.text_color_hex)
         bg_color_mode = theme.bg_color_mode == "custom" and "custom" or "theme"
         bg_color_hex = normalizeCssHex(theme.bg_color_hex)
         local um = theme.underline_mode
@@ -1628,6 +2007,11 @@ function ThemeSuite:applyTheme(theme, quiet)
         suite_settings:saveSetting(TEXT_COLOR_MODE_KEY, text_color_mode)
         suite_settings:saveSetting(BG_COLOR_MODE_KEY, bg_color_mode)
         suite_settings:saveSetting(UNDERLINE_MODE_KEY, underline_mode)
+    else
+        -- 旧格式的「我的主题」：没记录过配色覆盖，就按主题自己的颜色来。
+        -- 否则选图时自动置的那份「透明」会跟着一路甩过去，纸色主题也被穿成透明。
+        bg_color_mode = "theme"
+        suite_settings:saveSetting(BG_COLOR_MODE_KEY, bg_color_mode)
     end
 
     local pm = theme.page_mode
@@ -1648,6 +2032,36 @@ function ThemeSuite:applyTheme(theme, quiet)
         bg_image_night = nil
         suite_settings:saveSetting(BG_IMAGE_KEY, bg_image)
         suite_settings:saveSetting(BG_IMAGE_NIGHT_KEY, nil)
+    end
+
+    -- 铺满方式 / 位置也进主题：主题记着就用自己的，没记（预设、旧格式）
+    -- 就保持当前值，免得切个主题图忽然变形或换边裁。
+    local fit_t = theme.bg_fit
+    if fit_t == "fit" or fit_t == "crop" or fit_t == "stretch" then
+        bg_fit = fit_t
+        suite_settings:saveSetting(BG_FIT_KEY, fit_t)
+    end
+    local align_t = theme.bg_align
+    if align_t == "center" or align_t == "left" or align_t == "right"
+            or align_t == "top" or align_t == "bottom" then
+        bg_align = align_t
+        suite_settings:saveSetting(BG_ALIGN_KEY, align_t)
+    end
+
+    -- 图片透明度跟着主题走：主题记着多少就用多少；旧格式主题没这个字段，
+    -- 一律回 0，免得照片主题的透明度被带到纸色主题上。
+    local trans = normalizeTransparency(theme.bg_image_transparency)
+    if trans == nil then trans = 0 end
+    bg_image_transparency = trans
+    suite_settings:saveSetting(BG_IMAGE_TRANSPARENCY_KEY, trans)
+    invalidateUiBgBase()   -- 主题可能连图一起换，底图也跟着丢
+
+    -- 「透明」只在有背景图时才有意义：主题里没有图却记着透明（当年选图时
+    -- 插件自动置的那份），切过来就退回主题自己的纸色，不然纸色主题也被穿空。
+    if bg_color_mode == "custom" and bg_color_hex == "transparent"
+            and (type(bg_image) ~= "string" or bg_image == "") then
+        bg_color_mode = "theme"
+        suite_settings:saveSetting(BG_COLOR_MODE_KEY, bg_color_mode)
     end
 
     local m = theme.margins
@@ -1747,6 +2161,13 @@ function ThemeSuite:commitNewTheme(name)
         if not clash then break end
         serial = serial + 1
     until false
+    -- 没图的主题不该记「透明」：那通常是选图时插件自动置上的，存进快照会
+    -- 让纸色主题以后一切过来就变透明。
+    local snap_bg_mode, snap_bg_hex = bg_color_mode, bg_color_hex
+    if snap_bg_mode == "custom" and snap_bg_hex == "transparent"
+            and (type(bg_image) ~= "string" or bg_image == "") then
+        snap_bg_mode, snap_bg_hex = "theme", nil
+    end
     local theme = {
         key = key,
         label = name,
@@ -1767,8 +2188,8 @@ function ThemeSuite:commitNewTheme(name)
         -- the result depended on whatever state happened to be active.
         text_color_mode = text_color_mode,
         text_color_hex = text_color_hex,
-        bg_color_mode = bg_color_mode,
-        bg_color_hex = bg_color_hex,
+        bg_color_mode = snap_bg_mode,
+        bg_color_hex = snap_bg_hex,
         underline_mode = underline_mode,
         underline_hex = underline_hex,
         ui_bg_enabled = ui_bg_enabled,
@@ -1779,6 +2200,12 @@ function ThemeSuite:commitNewTheme(name)
         bg_image = bg_image,
         bg_image_night = nil,
         bg_image_set = true,
+        -- 图片透明度也进快照：换主题时按主题自己记的值还原（旧主题没这个
+        -- 字段就回 0，不会把照片主题的淡度甩到纸色主题上）。
+        bg_image_transparency = bg_image_transparency,
+        -- 铺满方式 / 位置一并记下，切主题时图不会被换一种裁法。
+        bg_fit = bg_fit,
+        bg_align = bg_align,
     }
     list[#list + 1] = theme
     writeSavedThemes(list)
@@ -1833,6 +2260,121 @@ function ThemeSuite:confirmDeleteTheme(theme)
     })
 end
 
+-- --------------------------------------------------- bg image transparency --
+-- 0 = 图原样，100 = 图完全看不见。只在「UI 层铺图」下可见（文字书模式 + 黑白屏）；
+-- 彩墨屏走引擎原生绘制、漫画模式不铺图，两种情况下调了也看不到变化。
+-- 改值只重建壁纸并重画，不做重排 —— 弹框还开着要立刻看到图的变化。
+function ThemeSuite:previewBgTransparency(value)
+    local v = normalizeTransparency(value)
+    if not v then return end
+    if v == bg_image_transparency then return end
+    bg_image_transparency = v
+    if not ui_bg_enabled then
+        -- 彩墨屏（引擎自己画彩色图）每改一格都要重出一张整屏 PNG，太慢；
+        -- 漫画模式压根不铺图。两种情况都只记值，等「应用」再落盘重画。
+        return
+    end
+    invalidateUiBg()
+    -- Coalesce: a drag fires far more events than an e-ink panel can show.
+    -- One scheduled repaint per ~120 ms is enough to feel live, and the value
+    -- read at paint time is always the newest one.
+    if bg_trans_preview_timer then return end
+    bg_trans_preview_timer = UIManager:scheduleIn(0.12, function()
+        bg_trans_preview_timer = nil
+        UIManager:setDirty("all", "ui")
+    end)
+end
+
+function ThemeSuite:commitBgTransparency(value)
+    local v = normalizeTransparency(value)
+    if not v then return end
+    if bg_trans_preview_timer then
+        UIManager:unschedule(bg_trans_preview_timer)
+        bg_trans_preview_timer = nil
+    end
+    bg_image_transparency = v
+    suite_settings:saveSetting(BG_IMAGE_TRANSPARENCY_KEY, v)
+    safeFlush(suite_settings, "suite settings")
+    invalidateUiBg()
+    if ui_bg_enabled then
+        -- 重建一次再整屏全刷：滑块上的「ui」波形在 Kindle 上换了这么大一片
+        -- 像素容易只是闪一下就回头，落盘这一步给个干净的全刷。
+        if not ensureUiBg() then
+            notify(_("背景图透明度已记下，但壁纸重建失败（图太大或缓存读不了），换一张小一点的图试试。"), 8)
+            return
+        end
+        UIManager:setDirty("all", "full")
+    else
+        -- 彩墨屏：图是 crengine 画的，换新缓存后必须让它重排一次才会换成
+        -- 新的图，refreshAll 里的 RedrawCurrentPage + 延迟重挂才会生效。
+        self:applyBackgroundImage()
+        refreshAll()
+    end
+    if type(bg_image) ~= "string" or bg_image == "" then
+        notify(T(_("背景图透明度已记下：%1%（还没选背景图，选了就按这个值铺）"),
+            tostring(v)), 5)
+    elseif self:effectivePageMode() == "comic" then
+        notify(T(_("背景图透明度已记下：%1%——漫画模式下不铺背景图，所以看不到效果；切回文字书就有。"),
+            tostring(v)), 6)
+    elseif color_eink_enabled then
+        notify(T(_("背景图透明度：%1%（彩墨屏走引擎原生铺图，已重出彩色缓存）。黑白屏请取消勾选「彩墨屏」，那样透明度能实时预览、铺满方式/位置也才生效。"),
+            tostring(v)), 8)
+    else
+        notify(T(_("背景图透明度：%1%（黑白屏 UI 层，已重建壁纸并全刷）"), tostring(v)), 5)
+    end
+end
+
+-- 铺满方式 / 位置：只重建壁纸缓存并重画，不做重排。
+function ThemeSuite:setBgFit(mode)
+    if mode ~= "fit" and mode ~= "stretch" and mode ~= "crop" then return end
+    if bg_fit == mode then return end
+    bg_fit = mode
+    suite_settings:saveSetting(BG_FIT_KEY, mode)
+    safeFlush(suite_settings, "suite settings")
+    -- 铺满方式换了＝缓存 PNG 换了，底图必须一起丢掉，只丢合成层会留着旧构图。
+    invalidateUiBgBase()
+    UIManager:setDirty("all", "ui")
+end
+
+function ThemeSuite:setBgAlign(align)
+    if align ~= "center" and align ~= "left" and align ~= "right"
+        and align ~= "top" and align ~= "bottom" then
+        return
+    end
+    if bg_align == align then return end
+    bg_align = align
+    suite_settings:saveSetting(BG_ALIGN_KEY, align)
+    safeFlush(suite_settings, "suite settings")
+    invalidateUiBgBase()
+    UIManager:setDirty("all", "ui")
+end
+
+function ThemeSuite:showBgTransparencyBlocks()
+    if not ok_alphablocks or type(AlphaBlocksWidget) ~= "table" then
+        notify(_("方块透明度控件不可用（themesuite_alphablocks.lua 缺失或加载失败），请检查插件文件是否完整。"))
+        return
+    end
+    local ok, widget = pcall(function()
+        return AlphaBlocksWidget:new{
+            value = bg_image_transparency,
+            on_change = function(v) self:previewBgTransparency(v) end,
+            on_apply = function(v)
+                defer(function() self:commitBgTransparency(v) end,
+                    "apply bg transparency")
+            end,
+            on_cancel = function(v)
+                defer(function() self:previewBgTransparency(v) end,
+                    "cancel bg transparency")
+            end,
+        }
+    end)
+    if not ok or not widget then
+        notify(T(_("方块透明度控件初始化失败：%1"), tostring(widget)))
+        return
+    end
+    UIManager:show(widget)
+end
+
 function ThemeSuite:chooseBackgroundImage()
     local key = BG_IMAGE_KEY
     local current_path = suite_settings:readSetting(key)
@@ -1848,20 +2390,33 @@ function ThemeSuite:chooseBackgroundImage()
         function(path)
             if not path then return end
             defer(function()
+                -- 一律顺手把背景色改成「透明」：CSS 底色压在背景图上层，底色不透明
+                -- 时图根本看不见，每次选完图还得再去配色里手动勾一遍。
+                -- bg 的自定义色是日夜共用一份，所以夜里也一样透出来。
+                local forced_transparent = not (bg_color_mode == "custom"
+                    and bg_color_hex == "transparent")
+                if forced_transparent then
+                    bg_color_mode, bg_color_hex = "custom", "transparent"
+                    suite_settings:saveSetting(BG_COLOR_MODE_KEY, "custom")
+                    suite_settings:saveSetting(BG_COLOR_HEX_KEY, "transparent")
+                end
                 suite_settings:saveSetting(key, path)
                 safeFlush(suite_settings, "suite settings")
                 bg_image = path
                 syncMarginsToTheme()  -- keep the current theme's bg image in sync
                 self:applyBackgroundImage()
                 refreshAll()
+                local name = path:match("([^/]+)$") or path
                 if self:effectivePageMode() == "comic" and not comic_keep_bg then
                     -- Don't leave the user staring at an apparently broken picker.
                     UIManager:show(InfoMessage:new{
-                        text = _("已保存背景图，但当前没勾「文字书模式」（漫画模式），漫画下不铺背景图，所以这本漫画上看不到它。勾选「文字书模式」即可显示（留白也会重新露出花纹）。"),
+                        text = _("已保存背景图，背景色已设为「透明」。但当前没勾「文字书模式」（漫画模式），漫画下不铺背景图，所以这本漫画上看不到它。勾选「文字书模式」即可显示（留白也会重新露出花纹）。"),
                         timeout = 12,
                     })
+                elseif forced_transparent then
+                    notify(T(_("已设置背景图：%1，背景色已设为「透明」"), name), 5)
                 else
-                    notify(T(_("已设置背景图：%1"), path:match("([^/]+)$") or path))
+                    notify(T(_("已设置背景图：%1"), name))
                 end
             end, "choose background image")
         end,
@@ -1886,14 +2441,6 @@ local COLOR_ACCESS = {
         mode_key = BG_COLOR_MODE_KEY, hex_key = BG_COLOR_HEX_KEY,
         title = _("背景色（#RRGGBB 或 #RRGGBBAA）"),
     },
-}
-
--- Translucent blue tints for layering a solid color OVER the background image.
-local BLUE_TINTS = {
-    { _("淡蓝 20%"), "#0066FF33" },
-    { _("中蓝 35%"), "#0066FF59" },
-    { _("浓蓝 50%"), "#0066FF80" },
-    { _("深蓝 65%"), "#0033CCA6" },
 }
 
 function ThemeSuite:setColorMode(kind, mode)
@@ -2000,17 +2547,6 @@ function ThemeSuite:buildColorMenu(kind)
                 self:setColorHex(kind, "transparent")
                 refreshMenuItem(tm)
             end,
-        }
-        local tints = {}
-        for _i, tint in ipairs(BLUE_TINTS) do
-            tints[#tints + 1] = {
-                text = tint[1] .. "  " .. tint[2],
-                callback = function() self:setColorHex(kind, tint[2]) end,
-            }
-        end
-        items[#items + 1] = {
-            text = _("蓝色蒙版（叠加背景图）"),
-            sub_item_table = tints,
         }
     end
     return items
@@ -2250,6 +2786,7 @@ end
 function ThemeSuite:init()
     ThemeSuite.instance = self
     self.ui.menu:registerToMainMenu(self)
+    pcall(sweepCacheDir)
     installUnderlinePatch()
     installUiLayerHooks()
     installFixedBgRefreshHook()
@@ -2391,7 +2928,7 @@ end
 -- default page mode. Saved ("我的主题") themes are kept.
 function ThemeSuite:confirmResetToDefaults()
     UIManager:show(ConfirmBox:new{
-        text = _("重置为默认设置？\n\n当前主题回到「黑白·常规」，清除背景图、字体色/背景色自定义、下划线色自定义、页面模式与边距覆盖；页面模式回到「文字书」，彩墨屏开关一并清掉。同时删除插件写入 KOReader 原生设置的 cre_background_image，避免关插件后背景残留。\n\n⚠️ 关闭或禁用插件前请务必先执行一次本重置。「我的主题」里保存的主题不会删除。"),
+        text = _("重置为默认设置？\n\n当前主题回到「黑白·常规」，清除背景图（含图片透明度）、字体色/背景色自定义、下划线色自定义、页面模式与边距覆盖；页面模式回到「文字书」，彩墨屏开关一并清掉。同时删除插件写入 KOReader 原生设置的 cre_background_image，避免关插件后背景残留。\n\n⚠️ 关闭或禁用插件前请务必先执行一次本重置。「我的主题」里保存的主题不会删除。"),
         ok_text = _("重置"),
         ok_callback = function()
             defer(function() self:resetToDefaults() end, "reset to defaults")
@@ -2440,7 +2977,7 @@ function ThemeSuite:addToMainMenu(menu_items)
             {
                 -- The everyday action, still one tap away. The version sits in
                 -- the label so a bug report can say which build is installed.
-                text = _("预设主题 v1.5.4-bg"),
+                text = _("预设主题 v1.5.7-bg"),
                 sub_item_table_func = function()
                     return safeThemeMenu(self.buildThemeMenu, self, presets, false)
                 end,
@@ -2468,7 +3005,7 @@ function ThemeSuite:addToMainMenu(menu_items)
                     },
                     {
                         -- The non-obvious dependency stays in the label.
-                        text = _("背景色（显示背景图需勾「透明」）"),
+                        text = _("背景色（选背景图时会自动置透明）"),
                         sub_item_table = self:buildColorMenu("bg"),
                     },
                     {
@@ -2551,6 +3088,7 @@ function ThemeSuite:addToMainMenu(menu_items)
                     {
                         text = _("选择背景图…"),
                         callback = function() self:chooseBackgroundImage() end,
+                        help_text = _("选好图会自动把「配色 → 背景色」设成「透明（只显示背景图）」——底色压在图上，不透明就看不见图。之后想压一层淡色，再去配色里改（可填半透明 #RRGGBBAA）。白天夜间共用一张图。"),
                     },
                     {
                         text = _("清除背景图"),
@@ -2567,6 +3105,106 @@ function ThemeSuite:addToMainMenu(menu_items)
                                 notify(_("已清除背景图"))
                             end, "clear bg image")
                         end,
+                    },
+                    {
+                        text_func = function()
+                            return T(_("图片透明度（%1%）"),
+                                tostring(bg_image_transparency))
+                        end,
+                        callback = function() self:showBgTransparencyBlocks() end,
+                        help_text = _("方块 0–100，每格 5，−/＋ 也是 5，点标题数字可精确输入。黑白屏：拖动时书页立刻跟着变（弹框可拖动，挪开就能看底下的图），只有点「应用」才保存。彩墨屏：图由引擎自己画，拖动时不预览，点「应用」后重出一张按透明度淡过的彩色缓存（可能要翻一页或全刷一次才看到）。漫画模式不铺背景图，调了也看不到。0% = 图原样，100% = 图完全看不见。"),
+                    },
+                    {
+                        text = _("铺满方式"),
+                        sub_item_table = {
+                            {
+                                text = _("裁剪铺满（保持比例填满，默认）"),
+                                radio = true,
+                                checked_func = function() return bg_fit == "crop" end,
+                                check_callback_updates_menu = true,
+                                callback = function(tm)
+                                    self:setBgFit("crop")
+                                    refreshMenuItem(tm)
+                                end,
+                            },
+                            {
+                                text = _("适应（整张可见，留白处是页底色）"),
+                                radio = true,
+                                checked_func = function() return bg_fit == "fit" end,
+                                check_callback_updates_menu = true,
+                                callback = function(tm)
+                                    self:setBgFit("fit")
+                                    refreshMenuItem(tm)
+                                end,
+                            },
+                            {
+                                text = _("拉伸铺满（会变形）"),
+                                radio = true,
+                                checked_func = function() return bg_fit == "stretch" end,
+                                check_callback_updates_menu = true,
+                                callback = function(tm)
+                                    self:setBgFit("stretch")
+                                    refreshMenuItem(tm)
+                                end,
+                            },
+                        },
+                        help_text = _("裁剪（默认）：等比放大到填满整屏，多出来的部分按「位置」裁掉，不留白、不变形。适应：等比缩到整张都看得见，空出来的地方是页底色，不填任何颜色。拉伸：强行拉成整屏、比例会变。竖排/横排各按当前屏幕重新算，转机器后自动跟着文字方向重排。只在黑白屏的 UI 层铺图（文字书模式）下生效；彩墨屏走引擎原生铺图仍是拉伸，漫画模式不铺图。"),
+                    },
+                    {
+                        text = _("位置（适应/裁剪时看得见）"),
+                        sub_item_table = {
+                            {
+                                text = _("居中（默认）"),
+                                radio = true,
+                                checked_func = function() return bg_align == "center" end,
+                                check_callback_updates_menu = true,
+                                callback = function(tm)
+                                    self:setBgAlign("center")
+                                    refreshMenuItem(tm)
+                                end,
+                            },
+                            {
+                                text = _("左"),
+                                radio = true,
+                                checked_func = function() return bg_align == "left" end,
+                                check_callback_updates_menu = true,
+                                callback = function(tm)
+                                    self:setBgAlign("left")
+                                    refreshMenuItem(tm)
+                                end,
+                            },
+                            {
+                                text = _("右"),
+                                radio = true,
+                                checked_func = function() return bg_align == "right" end,
+                                check_callback_updates_menu = true,
+                                callback = function(tm)
+                                    self:setBgAlign("right")
+                                    refreshMenuItem(tm)
+                                end,
+                            },
+                            {
+                                text = _("上"),
+                                radio = true,
+                                checked_func = function() return bg_align == "top" end,
+                                check_callback_updates_menu = true,
+                                callback = function(tm)
+                                    self:setBgAlign("top")
+                                    refreshMenuItem(tm)
+                                end,
+                            },
+                            {
+                                text = _("下"),
+                                radio = true,
+                                checked_func = function() return bg_align == "bottom" end,
+                                check_callback_updates_menu = true,
+                                callback = function(tm)
+                                    self:setBgAlign("bottom")
+                                    refreshMenuItem(tm)
+                                end,
+                            },
+                        },
+                        help_text = _("左/右 管横向，上/下 管纵向。适应时决定留白留哪边，裁剪时决定从哪边裁掉；拉伸铺满下没有作用。"),
                     },
                 },
             },
@@ -2590,10 +3228,14 @@ function ThemeSuite:addToMainMenu(menu_items)
                 text = _("固定背景图（仅文字区刷新 · Kindle专用）"),
                 checked_func = function() return fixed_bg_enabled end,
                 check_callback_updates_menu = true,
-                help_text = _("⚠️ 测试版 · Kindle 专用：锁住文字框外边框后，状态栏、页眉页脚、时间、页数、进度条等都不会随翻页刷新，请按需勾选使用。"
+                help_text = _("⚠️ 测试版 · Kindle 专用，慎用：本分支相对不稳定，可能出现整机重启或 KOReader 崩溃。"
+                    .. "锁住文字框外边框后，状态栏、页眉页脚、时间、页数、进度条等都不会随翻页刷新，请按需勾选使用。"
                     .. "黑白屏：翻页只重画文字区，框外背景静止、不闪。"
                     .. "彩墨屏：框外彩色静止 · 文字区灰阶局部刷新，插画与高亮要等整屏全刷才恢复彩色。"
-                    .. "文字区残影变重时手动全刷一次。"),
+                    .. "文字区残影变重时手动全刷一次。"
+                    .. "\n\n⚠️ 只配「边框式」背景图（花纹/留白在文字区外，正文压在白底上）。"
+                    .. "整页铺满的插画/照片背景请勿勾选：文字区走的是更轻的局部波形，"
+                    .. "会在图上留下一圈亮度不同的矩形接缝，文字残影也直接堆在图上。"),
                 callback = function(touchmenu_instance)
                     self:setFixedBg(not fixed_bg_enabled)
                     refreshMenuItem(touchmenu_instance)
