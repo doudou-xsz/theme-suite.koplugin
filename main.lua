@@ -1,5 +1,5 @@
 --[[
-Theme Suite (阅读背景)  v1.5.7-bg — self-contained (Kindle 测试版)
+Theme Suite (阅读背景)  v1.5.11-bg — self-contained (Kindle 测试版)
 ===============================================
 One tap applies a coordinated theme: book text colour + page background
 colour + a single user-chosen background image + underline colour + page
@@ -727,11 +727,9 @@ end
 -- SIGFPE（日志里那句 Floating point exception / core dumped，没有任何 Lua
 -- traceback，正是原生层炸掉的样子）。校验不过就删掉、回退原图，绝不把坏
 -- 图交出去。
-local CACHE_MIN_BYTES = 4096
-
 -- 缓存代次：旧版本是「直接写目标文件」，崩在半路/断电都会留下半截图。
 -- 换代次时把 cache/ 里的 png 全删一遍，保证升级后不会读到旧坏图。
-local CACHE_EPOCH = "2"
+-- （常量直接写在函数里：主 chunk 的局部量已经贴着 Lua 的 200 个上限了。）
 
 local function sweepCacheDir()
     local dir = getCacheDir()
@@ -742,7 +740,7 @@ local function sweepCacheDir()
         stamp = probe:read("*l")
         probe:close()
     end
-    if stamp == CACHE_EPOCH then return end
+    if stamp == "2" then return end
     local ok, iter, dir_obj = pcall(lfs.dir, dir)
     if ok and iter and dir_obj then
         local removed = 0
@@ -758,7 +756,7 @@ local function sweepCacheDir()
     end
     local out = io.open(marker, "w")
     if out then
-        out:write(CACHE_EPOCH)
+        out:write("2")
         out:close()
     end
 end
@@ -766,7 +764,7 @@ end
 local function cacheFileUsable(path)
     if not path then return false end
     local size = lfs.attributes(path, "size")
-    return type(size) == "number" and size >= CACHE_MIN_BYTES
+    return type(size) == "number" and size >= 4096
 end
 
 local function writeCachePng(bb, cache)
@@ -945,27 +943,26 @@ local function scaledBackgroundPath(source_path, force)
     return source_path
 end
 
--- 彩墨屏走引擎原生铺图（crengine 自己画，不受 UI 层影响），所以透明度只能
--- 烘进彩色缓存里：等比缩放到整屏后朝白底淡出，再写成 PNG 交给引擎。
--- 缓存名带透明度，改了值就是另一个文件，不会读到旧的。
+-- 彩墨屏走引擎原生铺图（crengine 自己画，不受 UI 层影响）。引擎只会把给它的
+-- 图拉到整页，所以铺满方式/位置/透明度这三样全部烘进彩色缓存：先用和黑白屏
+-- 同一个 buildWallpaperCanvas 按 fit/align 合成出整屏画布，再朝白底淡出，写成
+-- PNG 交给引擎——引擎拉的是一张已经裁好/摆好的整屏图，等于恒等拉伸。
+-- 缓存名带上铺满方式、位置与透明度，改任何一项就是另一个文件，不会读到旧的。
 local function scaledColorBackgroundPath(source_path, force)
     if not source_path or source_path == "" then return nil end
     if lfs.attributes(source_path, "mode") ~= "file" then return nil end
     local w, h = Screen:getWidth(), Screen:getHeight()
     local trans = bg_image_transparency or 0
-    local cache = getCacheDir() .. string.format("%dx%d_%s_color_%d.png", w, h,
-        hashString(source_path), trans)
+    local fit = bg_fit or "crop"
+    local align = bg_align or "center"
+    local cache = getCacheDir() .. string.format("%dx%d_%s_color_%s_%s_%d.png", w, h,
+        hashString(source_path), fit, align, trans)
     if not force and cacheFileUsable(cache) then return cache end
     local ok, result = pcall(function()
         local RenderImage = require("ui/renderimage")
         local src = RenderImage:renderImageFile(source_path, false, nil, nil)
         if not src then return nil end
-        local final
-        if src:getWidth() == w and src:getHeight() == h then
-            final = src:copy()
-        else
-            final = RenderImage:scaleBlitBuffer(src, w, h, true)
-        end
+        local final = buildWallpaperCanvas(src, w, h, fit, align)
         src:free()
         if not final then return nil end
         -- Same uniform-alpha trick as fadeUiBg(): blend the whole frame toward
@@ -988,8 +985,8 @@ local function scaledColorBackgroundPath(source_path, force)
         end
         local written = writeCachePng(final, cache)  -- BBRGB32 -> colour PNG, no dithering
         final:free()
-        -- 透明度过一格就换一个缓存名，旧档没有复用价值：留着只占卡。顺手清掉
-        -- 同一张图、同一方向下的其它透明度缓存。
+        -- 透明度/铺满方式/位置任一变化都换一个缓存名，旧档没有复用价值：留着
+        -- 只占卡。顺手清掉同一张图、同一方向下的其它彩色缓存。
         pcall(function()
             local dir = getCacheDir()
             local base = cache:match("[^/]+$")
@@ -1968,6 +1965,14 @@ function ThemeSuite:setColorEink(value)
     end, "apply color eink switch")
 end
 
+-- Forward declaration: applyTheme (below) references the typeset table, but the
+-- table itself is only built further down in this chunk. Without this line the
+-- reference inside applyTheme resolves to a nil GLOBAL `typeset` and every
+-- theme switch died with "attempt to index global 'typeset' (a nil value)"
+-- -- after margins/background had already been applied, which is why only
+-- font/font-size/line-spacing ever failed to restore on the real device.
+local typeset
+
 function ThemeSuite:applyTheme(theme, quiet)
     if not isValidTheme(theme) then
         notify(_("这套主题数据无效（没有配色信息），已忽略。"))
@@ -2081,6 +2086,12 @@ function ThemeSuite:applyTheme(theme, quiet)
     self._last_margin_signature = nil  -- force a fresh layout on theme switch
     self:applyBackgroundImage()
     self:applyMargins()
+    -- 排版三项（字体/字号/行距/字距）放在边距之后、全刷之前：边距已经触发过
+    -- 一次重排，这里改字号会再要一次 UpdatePos，合并到最后这一次全刷里落地。
+    if type(theme.typeset) == "table" then
+        local ok_ts, err_ts = pcall(typeset.apply, theme.typeset, self)
+        if not ok_ts then logger.warn("theme-suite: theme typeset apply failed:", err_ts) end
+    end
     applyUnderlineColor(self)
     refreshAll()
     if not quiet then
@@ -2129,6 +2140,186 @@ function ThemeSuite:saveCurrentAsTheme()
     }
     UIManager:show(dialog)
     dialog:onShowKeyboard()
+end
+
+-- ------------------------------------------- 排版（字体 / 字号 / 行距 / 字距）--
+-- 这些值不在插件自己的设置里，真正的值在 ReaderFont 的 configurable 表和
+-- 当前文档的 doc_settings 里（KOReader 本身按「书」记字号与行距）。所以快照
+-- 只读当前文档的真实值；还原时也直接落在这张 configurable 上，不动全局默认
+-- 字体的其它设置，避免把手动调好的阅读器界面一起改掉。
+--   font_size         = 未缩放的档位数字（KOReader 内部再 Screen:scaleBySize）
+--   line_spacing      = 行距百分比，100 = 默认
+--   word_spacing      = 「字距」的 {最小%, 最大%}
+--   font_base_weight  = 字重（400 = 常规）
+--   font_hinting      = 字形微调（0 关闭 / 1 微调 / 2 全高微调…）
+--   font_kerning      = 字偶间距（0 快 / 1 细 / 2 最好）
+--   font_gamma        = 字体加黑档位
+--   cjk_width_scaling = 中文宽度百分比
+--   word_expansion    = 两端对齐时字间拉伸百分比上限
+--   image_scaling     = 图片平滑缩放（true/false）
+-- 赋给 applyTheme 前面前置声明的那个 local；这里若写 `local typeset = {}`
+-- 会造出第二个同名变量，applyTheme 手里仍是个 nil。
+typeset = {}
+
+-- 键 → ReaderFont 的方法（原生菜单走的同一条路，clamp/缩放/重排都由它负责）
+-- → 文档 setter（只在 ReaderFont 缺这个方法时兜底）。
+typeset.ITEMS = {
+    { "font_face", "onSetFont", "setFontFace" },
+    { "font_size", "onSetFontSize", "setFontSize" },
+    { "line_spacing", "onSetLineSpace", "setInterlineSpacePercent" },
+    { "font_base_weight", "onSetFontBaseWeight", "setFontBaseWeight" },
+    { "font_hinting", "onSetFontHinting", "setFontHinting" },
+    { "font_kerning", "onSetFontKerning", "setFontKerning" },
+    { "font_gamma", "onSetFontGamma", "setGammaIndex" },
+    { "cjk_width_scaling", "onSetCJKWidthScaling", "setCJKWidthScaling" },
+    { "word_expansion", "onSetWordExpansion", "setWordExpansion" },
+}
+
+-- 快照：读当前文档的真实排版值。
+function typeset.snapshot(inst)
+    inst = inst or ThemeSuite.instance
+    local ui = inst and inst.ui
+    local font = ui and ui.font
+    local doc = ui and ui.document
+    local cfg = doc and doc.configurable
+    if not ui or not cfg then return nil end
+    local snap = {}
+    if font and type(font.font_face) == "string" and font.font_face ~= "" then
+        snap.font_face = font.font_face
+    elseif doc and type(doc.getFontFace) == "function" then
+        local ok_face, face = pcall(doc.getFontFace, doc)
+        if ok_face and type(face) == "string" and face ~= "" then snap.font_face = face end
+    end
+    for _i, item in ipairs(typeset.ITEMS) do
+        local key = item[1]
+        if key ~= "font_face" then
+            local n = tonumber(cfg[key])
+            if n and n > 0 then snap[key] = math.floor(n + 0.5) end
+        end
+    end
+    local ws = cfg.word_spacing
+    if type(ws) == "table" then
+        local wmin, wmax = tonumber(ws[1]), tonumber(ws[2])
+        if wmin and wmax then
+            snap.word_spacing = { math.floor(wmin + 0.5), math.floor(wmax + 0.5) }
+        end
+    end
+    if cfg.smooth_scaling ~= nil then
+        snap.image_scaling = (cfg.smooth_scaling == 1 or cfg.smooth_scaling == true)
+    end
+    local any = snap.font_face or snap.image_scaling ~= nil or snap.word_spacing ~= nil
+    if not any then
+        for _i, item in ipairs(typeset.ITEMS) do
+            if snap[item[1]] ~= nil then any = true; break end
+        end
+    end
+    if not any then return nil end
+    return snap
+end
+
+-- 还原：一律走 ReaderFont 自己的 onSetXxx —— 原生菜单点「字体 / 字号 / 行距」
+-- 走的就是这条，clamp 范围、Screen:scaleBySize、重排全都由它负责；之前直接改
+-- configurable 再调文档 setter，真机上字体会被后续重排盖回去。应用期间把
+-- ReaderFont 那几条「字号已设置…」提示临时静音，结束后原样还原。
+-- 字体不在本机字体表里时 onSetFont 静默无效，最后用快照对比记一条日志。
+function typeset.apply(snap, inst)
+    inst = inst or ThemeSuite.instance
+    local ui = inst and inst.ui
+    local font = ui and ui.font
+    local doc = ui and ui.document
+    local cfg = doc and doc.configurable
+    if not ui or not doc or not cfg or type(snap) ~= "table" then return false end
+    local before = typeset.snapshot(inst) or {}
+    local Notification = package.loaded["ui/widget/notification"]
+    if not Notification then
+        local ok_req, mod = pcall(require, "ui/widget/notification")
+        Notification = ok_req and mod or nil
+    end
+    local orig_notify = Notification and Notification.notify
+    if orig_notify then Notification.notify = function() return end end
+    local ok_run, err_run = pcall(function()
+        for _i, item in ipairs(typeset.ITEMS) do
+            local key, method, fallback = item[1], item[2], item[3]
+            local value = snap[key]
+            if value ~= nil and tostring(before[key]) ~= tostring(value) then
+                if key == "font_face" then
+                    if type(value) == "string" and value ~= "" then
+                        if font and type(font[method]) == "function" then
+                            font[method](font, value)
+                        else
+                            pcall(doc.setFontFace, doc, value)
+                        end
+                    end
+                elseif font and type(font[method]) == "function" then
+                    font[method](font, value)
+                elseif type(doc[fallback]) == "function" then
+                    cfg[key] = value
+                    -- 文档层的 setFontSize 收的是已缩放像素，其余 setter 收原值
+                    pcall(doc[fallback], doc,
+                        key == "font_size" and Screen:scaleBySize(value) or value)
+                end
+            end
+        end
+        local ws = snap.word_spacing
+        if type(ws) == "table" and tonumber(ws[1]) and tonumber(ws[2]) then
+            local vals = { math.floor(tonumber(ws[1]) + 0.5), math.floor(tonumber(ws[2]) + 0.5) }
+            local old = type(before.word_spacing) == "table" and before.word_spacing or {}
+            if tostring(old[1]) ~= tostring(vals[1]) or tostring(old[2]) ~= tostring(vals[2]) then
+                if font and type(font.onSetWordSpacing) == "function" then
+                    font:onSetWordSpacing(vals)
+                else
+                    cfg.word_spacing = { vals[1], vals[2] }
+                    pcall(doc.setWordSpacing, doc, vals)
+                end
+            end
+        end
+        if snap.image_scaling ~= nil and type(doc.setImageScaling) == "function" then
+            local on = snap.image_scaling and true or false
+            local cur = (cfg.smooth_scaling == 1 or cfg.smooth_scaling == true)
+            if cur ~= on then
+                cfg.smooth_scaling = on and 1 or 0
+                pcall(doc.setImageScaling, doc, on)
+            end
+        end
+    end)
+    if orig_notify then Notification.notify = orig_notify end
+    if not ok_run then
+        logger.warn("theme-suite: theme typeset apply error:", tostring(err_run))
+    end
+    local after = typeset.snapshot(inst) or before
+    -- 字体是「全局默认 + 每书覆盖」两层：两层都写，否则这本切过去了、下一本
+    -- 开出来又变回旧字体。
+    if after.font_face and after.font_face ~= before.font_face then
+        local ds = ui.doc_settings
+        if type(ds) == "table" and type(ds.saveSetting) == "function" then
+            pcall(ds.saveSetting, ds, "font_face", after.font_face)
+        end
+        if type(G_reader_settings) == "table" then
+            pcall(function()
+                G_reader_settings:saveSetting("cre_font", after.font_face)
+                safeFlush(G_reader_settings, "theme font")
+            end)
+        end
+    elseif type(snap.font_face) == "string" and snap.font_face ~= ""
+            and after.font_face ~= snap.font_face then
+        logger.warn("theme-suite: theme font not in this device's font list:",
+            snap.font_face)
+    end
+    local changed = false
+    for k, v in pairs(after) do
+        if type(v) == "table" then
+            local b = type(before[k]) == "table" and before[k] or {}
+            if tostring(b[1]) ~= tostring(v[1]) or tostring(b[2]) ~= tostring(v[2]) then
+                changed = true
+            end
+        elseif tostring(before[k]) ~= tostring(v) then
+            changed = true
+        end
+    end
+    logger.info("theme-suite: theme typeset applied face=%s size=%s line=%s word=%s changed=%s",
+        tostring(after.font_face), tostring(after.font_size), tostring(after.line_spacing),
+        tostring(after.word_spacing and after.word_spacing[1]), tostring(changed))
+    return changed
 end
 
 -- Runs on the NEXT UI tick, after the InputDialog is fully closed. Builds a
@@ -2206,7 +2397,15 @@ function ThemeSuite:commitNewTheme(name)
         -- 铺满方式 / 位置一并记下，切主题时图不会被换一种裁法。
         bg_fit = bg_fit,
         bg_align = bg_align,
+        -- 字体 / 字号 / 行距 / 字距：只读当前文档的真实值，没有就不写这个字段，
+        -- 旧主题（没这字段）切过来时保持你手上现在的排版不动。
+        typeset = typeset.snapshot(self),
     }
+    local snap_ts = theme.typeset
+    logger.info("theme-suite: saved theme typeset face=%s size=%s line=%s word=%s",
+        tostring(snap_ts and snap_ts.font_face), tostring(snap_ts and snap_ts.font_size),
+        tostring(snap_ts and snap_ts.line_spacing),
+        tostring(snap_ts and snap_ts.word_spacing and snap_ts.word_spacing[1]))
     list[#list + 1] = theme
     writeSavedThemes(list)
     notify(T(_("已保存主题「%1」"), name))
@@ -2317,7 +2516,7 @@ function ThemeSuite:commitBgTransparency(value)
         notify(T(_("背景图透明度已记下：%1%——漫画模式下不铺背景图，所以看不到效果；切回文字书就有。"),
             tostring(v)), 6)
     elseif color_eink_enabled then
-        notify(T(_("背景图透明度：%1%（彩墨屏走引擎原生铺图，已重出彩色缓存）。黑白屏请取消勾选「彩墨屏」，那样透明度能实时预览、铺满方式/位置也才生效。"),
+        notify(T(_("背景图透明度：%1%（彩墨屏走引擎原生铺图，已重出彩色缓存）。"),
             tostring(v)), 8)
     else
         notify(T(_("背景图透明度：%1%（黑白屏 UI 层，已重建壁纸并全刷）"), tostring(v)), 5)
@@ -2333,7 +2532,14 @@ function ThemeSuite:setBgFit(mode)
     safeFlush(suite_settings, "suite settings")
     -- 铺满方式换了＝缓存 PNG 换了，底图必须一起丢掉，只丢合成层会留着旧构图。
     invalidateUiBgBase()
-    UIManager:setDirty("all", "ui")
+    if ui_bg_enabled then
+        UIManager:setDirty("all", "ui")
+    else
+        -- 彩墨屏：图是 crengine 画的，缓存名带了铺满方式，重出新缓存后必须
+        -- 重新交给引擎并让它重画一次，否则屏幕上还是旧的那张。
+        self:applyBackgroundImage()
+        refreshAll()
+    end
 end
 
 function ThemeSuite:setBgAlign(align)
@@ -2346,7 +2552,12 @@ function ThemeSuite:setBgAlign(align)
     suite_settings:saveSetting(BG_ALIGN_KEY, align)
     safeFlush(suite_settings, "suite settings")
     invalidateUiBgBase()
-    UIManager:setDirty("all", "ui")
+    if ui_bg_enabled then
+        UIManager:setDirty("all", "ui")
+    else
+        self:applyBackgroundImage()
+        refreshAll()
+    end
 end
 
 function ThemeSuite:showBgTransparencyBlocks()
@@ -2834,7 +3045,15 @@ local function themeLabel(theme, index, preset)
     local label = theme.label
     if type(label) ~= "string" or label == "" then label = theme.key end
     if type(label) ~= "string" or label == "" then label = _("（未命名主题）") end
-    local suffix = (theme.user and theme.snapshot ~= 1) and _(" ·旧") or ""
+    local suffix = ""
+    if theme.user then
+        if theme.snapshot ~= 1 then
+            suffix = _(" ·旧")
+        elseif type(theme.typeset) ~= "table" then
+            -- 存的时候没读到排版（旧版保存的主题）：切过来不动字体字号
+            suffix = _(" ·无排版")
+        end
+    end
     if preset and not theme.user then
         local fg = theme.day and theme.day.fg
         if INLINE_COLOR and type(fg) == "string"
@@ -2856,7 +3075,24 @@ local function themeHelpText(theme, deletable)
         return T(_("点击应用；%1\n白天：字色 %2 / 底色 %3\n夜间：字色 %4 / 底色 %5"),
             gesture, tostring(d.fg), tostring(d.bg), tostring(n.fg), tostring(n.bg))
     end
-    return T(_("点击应用；%1"), gesture)
+    -- 「我的主题」把排版一并记下了就一起报出来，方便分辨哪套是带字体/字号的。
+    local ts = theme.typeset
+    local extra = ""
+    if type(ts) == "table" then
+        local bits = {}
+        if ts.font_face then bits[#bits + 1] = _("字体 ") .. tostring(ts.font_face) end
+        if ts.font_base_weight then bits[#bits + 1] = _("字重 ") .. tostring(ts.font_base_weight) end
+        if ts.font_size then bits[#bits + 1] = _("字号 ") .. tostring(ts.font_size) end
+        if ts.line_spacing then bits[#bits + 1] = _("行距 ") .. tostring(ts.line_spacing) .. "%" end
+        if type(ts.word_spacing) == "table" and ts.word_spacing[1] and ts.word_spacing[2] then
+            bits[#bits + 1] = _("字距 ") .. tostring(ts.word_spacing[1])
+                .. "–" .. tostring(ts.word_spacing[2]) .. "%"
+        end
+        if #bits > 0 then
+            extra = "\n" .. _("排版：") .. table.concat(bits, " / ")
+        end
+    end
+    return T(_("点击应用；%1"), gesture) .. extra
 end
 
 function ThemeSuite:buildThemeMenu(themes, deletable)
@@ -2977,7 +3213,7 @@ function ThemeSuite:addToMainMenu(menu_items)
             {
                 -- The everyday action, still one tap away. The version sits in
                 -- the label so a bug report can say which build is installed.
-                text = _("预设主题 v1.5.7-bg"),
+                text = _("预设主题 v1.5.11-bg"),
                 sub_item_table_func = function()
                     return safeThemeMenu(self.buildThemeMenu, self, presets, false)
                 end,
@@ -2991,6 +3227,7 @@ function ThemeSuite:addToMainMenu(menu_items)
                     items[#items + 1] = {
                         text = _("保存当前设置为新主题"),
                         separator = true,
+                        help_text = _("整套外观一次存下，点哪套就整套套用（按最后一次点击生效，不做叠加）：\n· 排版：字体、字重、字号、行距、字距、中文宽度、字形微调 / 字偶间距、字体加黑、两端对齐拉伸上限、图片平滑缩放\n· 配色：字色 / 底色（含自定义与透明）、下划线颜色与模式\n· 背景图：图片、图片透明度、铺满方式、位置\n· 版式：上/下/左边距、页面模式（文字书 / 漫画）\n切回这套主题时按它自己记的值逐项还原；旧主题没记过的项（例如字体）会保持你当前设置不动。"),
                         callback = function() self:saveCurrentAsTheme() end,
                     }
                     return items
@@ -3148,7 +3385,7 @@ function ThemeSuite:addToMainMenu(menu_items)
                                 end,
                             },
                         },
-                        help_text = _("裁剪（默认）：等比放大到填满整屏，多出来的部分按「位置」裁掉，不留白、不变形。适应：等比缩到整张都看得见，空出来的地方是页底色，不填任何颜色。拉伸：强行拉成整屏、比例会变。竖排/横排各按当前屏幕重新算，转机器后自动跟着文字方向重排。只在黑白屏的 UI 层铺图（文字书模式）下生效；彩墨屏走引擎原生铺图仍是拉伸，漫画模式不铺图。"),
+                        help_text = _("裁剪（默认）：等比放大到填满整屏，多出来的部分按「位置」裁掉，不留白、不变形。适应：等比缩到整张都看得见，空出来的地方黑白屏是页底色、不填任何颜色（彩墨屏下留白是白色）。拉伸：强行拉成整屏、比例会变。竖排/横排各按当前屏幕重新算，转机器后自动跟着文字方向重排。黑白屏走 UI 层铺图、彩墨屏把裁剪/摆位烘进彩色缓存再交给引擎，两条路都生效；漫画模式不铺图。"),
                     },
                     {
                         text = _("位置（适应/裁剪时看得见）"),
